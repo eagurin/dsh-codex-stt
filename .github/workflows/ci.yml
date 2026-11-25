@@ -17,7 +17,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: none
       - name: Syntax check
         run: node --check index.js
       - name: Manifest, patch, locales, and docs
