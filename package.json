@@ -41,7 +41,10 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "docs"
   ],
   "scripts": {
     "check": "node --check index.js && node scripts/check.mjs"
