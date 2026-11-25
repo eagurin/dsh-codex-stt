@@ -29,7 +29,9 @@ pair back into that same auth file, and it never prints token values.
    `plugin_manager(action="list_bundles")` → find `@deepseek-ai/dsh-experimental-voice-input-bundle`.
    If `enabled` is false, run `plugin_manager(action="set_bundle", target="@deepseek-ai/dsh-experimental-voice-input-bundle", enabled=true)`
    **before** installing this bundle. Bundle layers apply in selection order: this bundle's patch must
-   come after Voice Input's, or its `defaultProvider` override loses to Voice Input's `sensevoice-local`.
+   come after Voice Input's, or its `defaultProvider` override loses to Voice Input's `sensevoice-local`
+   and an extra profile write is needed. The plugin repairs such a dead selection on activation, but
+   the correct order avoids the write and is what the installation instructions assume.
 3. **A Codex sign-in exists.** Check that `~/.codex/auth.json` parses and contains
    `tokens.access_token` and `auth_mode: "chatgpt"`. Check *presence only* — never print or copy token
    values. If the file is missing or has no access token, stop and ask the user to run `codex login`
