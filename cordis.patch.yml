@@ -1,0 +1,31 @@
+# DeepSeek Harness bundle layer for dsh-codex-stt.
+#
+# Applied after the bundles listed earlier in the profile, so it can point the
+# Voice Input service at this recognizer and switch off what it replaces.
+- insert:
+    - id: speech-to-text-codex
+      name: 'dsh-codex-stt'
+      config:
+        # gpt-transcribe is the recorded-audio model: context-aware, no
+        # truncation on a long commit, measurably better on names and terms.
+        model: gpt-transcribe
+        chunkSeconds: 25
+- id: speech-to-text
+  name: '@deepseek-ai/dsh-experimental-speech-to-text'
+  config:
+    defaultProvider: codex-realtime
+    # Forcing Russian keeps English product names in Latin script; `languages`
+    # (not the singular `language`) is what the transcription models read.
+    language: ru
+# The local SenseVoice recognizer is switched off so Voice Input has one ready
+# recognizer and never offers a ~1 GB model download. Remove these two lines to
+# get the local recognizer back.
+- id: speech-to-text-sensevoice
+  disabled: true
+# The Remote refuses recordings over its own limits; the defaults (2 minutes,
+# 4 MiB) are the reason a long dictation is cut. 10 minutes is the desktop cap.
+- id: api-speech-to-text
+  name: '@deepseek-ai/dsh-experimental-api-speech-to-text'
+  config:
+    maxAudioBytes: 25165824
+    maxDurationSeconds: 600

@@ -1,0 +1,54 @@
+name: Bug report
+description: The microphone, installation, or transcript is not working as documented.
+title: "[bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Never paste tokens or the contents of `~/.codex/auth.json`. They are live credentials.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you got.
+      placeholder: I clicked the microphone, spoke, then Stop and...
+    validations:
+      required: true
+  - type: input
+    id: error
+    attributes:
+      label: Exact text from the recording toolbar
+      description: Copy it verbatim, including the Russian prefix if present.
+  - type: input
+    id: dsh-version
+    attributes:
+      label: DeepSeek Harness version
+      placeholder: 0.2.2-rc.5
+    validations:
+      required: true
+  - type: input
+    id: bundle-version
+    attributes:
+      label: dsh-codex-stt version
+      placeholder: 0.2.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: macOS 15.2 (Apple silicon) / Ubuntu 24.04
+    validations:
+      required: true
+  - type: textarea
+    id: rows
+    attributes:
+      label: Plugin rows
+      description: Output of `plugin_manager` list_plugins filtered to the `speech-*` entries.
+      render: json
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Config changes, other plugins, proxy, unusual microphone.

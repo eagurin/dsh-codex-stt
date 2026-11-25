@@ -1,0 +1,16 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="15" y="5.5" width="6" height="13" rx="3" fill="url(#mic-body)"/>
+  <path d="M11.5 16.5V17.7C11.5 21.2899 14.4101 24.2 18 24.2C21.5899 24.2 24.5 21.2899 24.5 17.7V16.5" stroke="url(#mic-arc)" stroke-width="2" stroke-linecap="round"/>
+  <path d="M18 24.2V27.5" stroke="url(#mic-arc)" stroke-width="2" stroke-linecap="round"/>
+  <path d="M14.2 27.5H21.8" stroke="url(#mic-arc)" stroke-width="2" stroke-linecap="round"/>
+  <defs>
+    <linearGradient id="mic-body" x1="15" y1="5.5" x2="21.4" y2="18.5" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#67C7FE"/>
+      <stop offset="1" stop-color="#3F77D8"/>
+    </linearGradient>
+    <linearGradient id="mic-arc" x1="11.5" y1="16.5" x2="25.6" y2="27.5" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#5FB6F6"/>
+      <stop offset="1" stop-color="#3F77D8"/>
+    </linearGradient>
+  </defs>
+</svg>

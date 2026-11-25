@@ -1,0 +1,31 @@
+name: Feature request
+description: Suggest a capability or a configuration option.
+title: "[feat]: "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to dictate or automate, and what currently blocks it.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behaviour
+      description: What should the plugin do differently? Name the configuration key if it is an option.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Profile overrides, another recognizer, manual editing...
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - label: This stays inside the plugin's role (a recognizer for Voice Input) and adds no model tools or Session events.
+          required: true

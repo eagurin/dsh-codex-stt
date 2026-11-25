@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+pnpm-lock.yaml
+
+# OS and editors
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Local experiments
+*.wav
+*.m4a
+*.mp3
+*.aiff
+*.pcm
+tmp/
+*.log
+
+# Secrets — never commit a Codex sign-in
+auth.json
+.env
+.env.*
+!.env.example

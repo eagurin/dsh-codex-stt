@@ -1,0 +1,54 @@
+{
+  "name": "dsh-codex-stt",
+  "version": "0.2.0",
+  "description": "OpenAI Codex speech recognition for DeepSeek Harness: dictate into the composer on a ChatGPT/Codex subscription, no API key",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "author": "eagurin",
+  "homepage": "https://github.com/eagurin/dsh-codex-stt#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eagurin/dsh-codex-stt.git"
+  },
+  "bugs": {
+    "url": "https://github.com/eagurin/dsh-codex-stt/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "dsh-bundle",
+    "speech-to-text",
+    "stt",
+    "dictation",
+    "openai",
+    "codex",
+    "realtime",
+    "voice-input"
+  ],
+  "engines": {
+    "dsh": ">=0.2.2-0"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "scripts": {
+    "check": "node --check index.js && node scripts/check.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
