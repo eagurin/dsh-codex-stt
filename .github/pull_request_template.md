@@ -12,7 +12,8 @@
 
 <!--
 Include the DSH version and the command or recording you used. Recognition
-changes must include before/after transcripts, as described in docs/quality.md.
+changes must include before/after transcripts, as described in docs/quality.md. Use synthetic
+audio (for example `say` output) or invented phrases — never a real dictation.
 -->
 
 ## Checklist

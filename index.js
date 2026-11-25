@@ -15,18 +15,36 @@
  * Audio is transcribed only by OpenAI, is never stored here, and each recording
  * is sent once for one transcript.
  */
-import { readFile, rename, writeFile } from 'node:fs/promises'
+import { readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 export const name = 'speech-to-text-codex'
+
+/**
+ * Config schema for the Loader row: it validates the row at activation, so a typo
+ * fails loudly instead of silently falling back to a default, and the fields become
+ * discoverable through `Config.listConfigs`.
+ *
+ * The dependency is a real one: a git install resolves it. A plain directory `link:`
+ * has no dependency tree, so the schema is omitted there and `resolveSettings` still
+ * validates every field itself.
+ */
+let schema
+try {
+  schema = (await import('@deepseek-ai/schemastery')).default
+} catch {
+  schema = undefined
+}
+
+
 
 /** The Voice Input service supplies the registry; without it this plugin stays inactive. */
 export const inject = ['speechToText']
 
 const PROVIDER_ID = 'codex-realtime'
 const CLIENT_SECRETS_URL = 'https://api.openai.com/v1/realtime/client_secrets'
-const REALTIME_WS_URL = 'wss://api.openai.com/v1/realtime'
+const REALTIME_WS_URL = 'wss://api.openai.com/v1/realtime?intent=transcription'
 const OAUTH_TOKEN_URL = 'https://auth.openai.com/oauth/token'
 const OAUTH_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann'
 const DEFAULT_MODEL = 'gpt-transcribe'
@@ -42,7 +60,9 @@ const DEFAULT_PROMPT =
 const REALTIME_RATE = 24000
 /** One second of PCM16 mono: the append granularity while sending a fragment. */
 const SUB_CHUNK_BYTES = REALTIME_RATE * 2
-/** Shorter tails are rejected by the endpoint ("buffer too small"), so they join the previous fragment. */
+/** Queue depth above which sending pauses: ~2 s of base64 audio. */
+const MAX_BUFFERED_BYTES = 256 * 1024
+/** Very short tails add a commit with almost no audio; they join the previous fragment. */
 const MIN_COMMIT_BYTES = Math.round(REALTIME_RATE * 2 * 0.1)
 const REFRESH_SKEW_SECONDS = 120
 
@@ -50,9 +70,21 @@ const REFRESH_SKEW_SECONDS = 120
  * Accepted language hints. `auto` omits the hint and lets the model detect it.
  * The list stays ISO-639-1 codes that the transcription models accept.
  */
-const LANGUAGES = ['auto', 'ru', 'en', 'de', 'fr', 'es', 'pt', 'ja', 'ko', 'zh']
+const LANGUAGES = ['auto', 'ru', 'en', 'de', 'fr', 'es', 'pt', 'it', 'nl', 'pl', 'uk', 'tr', 'cs', 'sv', 'ja', 'ko', 'zh']
+
+export const Config = schema === undefined ? undefined : schema.object({
+  model: schema.string().default(DEFAULT_MODEL).description('Transcription model, e.g. gpt-transcribe or gpt-live-transcribe'),
+  chunkSeconds: schema.number().min(5).max(600).step(1).default(DEFAULT_CHUNK_SECONDS).description('Fragment length in seconds'),
+  prompt: schema.string().default('').description('Context hint for the recording; empty sends none'),
+  delay: schema.union(['', 'minimal', 'low', 'medium', 'high', 'xhigh']).default('').description('Latency hint; live models only'),
+  keywords: schema.array(schema.string()).default([]).description('Vocabulary hints, up to 20'),
+  authFile: schema.string().default('').description('Codex sign-in path; must end in auth.json, empty uses ~/.codex/auth.json'),
+}).description('OpenAI Codex speech recognition for DeepSeek Harness')
 
 let refreshInFlight = null
+/** Last time this process asked the token endpoint; a systemic 401 must not rotate on every attempt. */
+let lastRefreshAttemptAt = 0
+const REFRESH_COOLDOWN_MS = 60_000
 
 /**
  * Register the recognizer with the live speech service.
@@ -73,19 +105,33 @@ export function apply(ctx, config) {
     })
     return () => dispose()
   })
-  // Self-heal a dead selection: bundle layers apply in selection order, so a
-  // later Voice Input enable can restore its `defaultProvider` and point the
-  // microphone at a recognizer this profile no longer has (SenseVoice is
-  // disabled here). Only a selection naming no registered provider is changed;
-  // a working choice is never overridden.
+  // Self-heal a dead selection: bundle layers apply in selection order, so a later
+  // Voice Input enable can restore its `defaultProvider` and point the microphone at
+  // a recognizer this profile no longer has (SenseVoice is disabled here).
+  //
+  // The check runs one tick after activation, not during `apply`: at apply time the
+  // registry is still half-built, and repairing against it would override a choice
+  // made by a plugin that registers later. It also only repairs the shipped
+  // recognizer this patch disables (or an empty selection) — any other dead id
+  // belongs to someone else's plugin and is not ours to override.
   ctx.effect(() => {
-    const repair = () => {
+    let disposed = false
+    const timer = setTimeout(() => {
+      if (disposed) return
       const snapshot = ctx.speechToText.snapshot()
-      if (snapshot.providers.some((provider) => provider.id === snapshot.selection.providerId)) return
-      void Promise.resolve(ctx.speechToText.configure({ providerId: PROVIDER_ID })).catch(() => {})
+      const selected = snapshot.selection?.providerId
+      const known = snapshot.providers.some((provider) => provider.id === selected)
+      if (known) return
+      const repairable = selected === undefined || selected === null || selected === '' || selected === 'sensevoice-local'
+      if (!repairable) return
+      const language = snapshot.selection?.language
+      const patch = language === undefined ? { providerId: PROVIDER_ID } : { providerId: PROVIDER_ID, language }
+      void Promise.resolve(ctx.speechToText.configure(patch)).catch(() => {})
+    }, 0)
+    return () => {
+      disposed = true
+      clearTimeout(timer)
     }
-    repair()
-    return () => {}
   })
 }
 
@@ -96,10 +142,13 @@ export function apply(ctx, config) {
  */
 function resolveSettings(config) {
   const raw = config && typeof config === 'object' ? config : {}
-  const authFile =
-    typeof raw.authFile === 'string' && raw.authFile.trim() !== ''
-      ? raw.authFile.trim()
-      : join(homedir(), '.codex', 'auth.json')
+  // The override exists for test setups. It must still name a file called
+  // `auth.json`, so a copy-pasted config cannot point the refresh write-back at an
+  // unrelated file owned by the user and overwrite it with auth JSON.
+  const override = typeof raw.authFile === 'string' && raw.authFile.trim() !== '' ? raw.authFile.trim() : ''
+  const authFile = override !== '' && /(^|\/)auth\.json$/.test(override)
+    ? override
+    : join(homedir(), '.codex', 'auth.json')
   const model = typeof raw.model === 'string' && raw.model.trim() !== '' ? raw.model.trim() : DEFAULT_MODEL
   const prompt = typeof raw.prompt === 'string' ? raw.prompt.trim() : null
   const chunkSeconds =
@@ -129,15 +178,21 @@ async function transcribe(settings, input, signal) {
   const startedAt = Date.now()
   const audio = parseWav(input.audio)
   const audioSeconds = audio.frames / audio.sampleRate
+  if (audio.frames === 0) throw new Error('Запись пустая: в файле нет звука.')
   if (audio.frames < audio.sampleRate * 0.1) {
     return { text: '', audioSeconds, inferenceSeconds: 0 }
   }
   const pcm = toRealtimePcm(audio)
+  // Sending digital silence costs a session and waits out the no-progress timeout;
+  // the recorder can produce a key-press with no speech.
+  if (isSilent(pcm)) return { text: '', audioSeconds, inferenceSeconds: 0 }
   const language = typeof input.language === 'string' && input.language !== 'auto' ? input.language : ''
   const token = await accessToken(settings, signal)
   const secret = await mintClientSecret(settings, token, language, signal)
+  const realtimeStartedAt = Date.now()
   const text = await transcribeOverRealtime(settings, secret, pcm, { audioSeconds, language, signal })
-  return { text, audioSeconds, inferenceSeconds: (Date.now() - startedAt) / 1000 }
+  // Time spent in the transcription session itself, not auth and secret minting.
+  return { text, audioSeconds, inferenceSeconds: (Date.now() - realtimeStartedAt) / 1000, setupSeconds: (realtimeStartedAt - startedAt) / 1000 }
 }
 
 // ------------------------------------------------------------------ credentials
@@ -154,6 +209,11 @@ async function accessToken(settings, signal) {
   if (typeof current !== 'string' || current === '') {
     throw new Error('Вход Codex не выполнен. Выполните codex login и повторите.')
   }
+  // A token with whitespace or control characters would be echoed back by fetch's
+  // header validation, putting the value into the visible error; refuse it first.
+  if (!/^[A-Za-z0-9._~+/-]+=*$/.test(current)) {
+    throw new Error('Файл входа Codex содержит некорректный токен. Выполните codex login.')
+  }
   const expiresAt = jwtExpiresAt(current)
   if (expiresAt !== undefined && expiresAt - Date.now() / 1000 < REFRESH_SKEW_SECONDS) {
     return await refreshAccessToken(settings, signal)
@@ -165,13 +225,29 @@ async function accessToken(settings, signal) {
  * @param {string} path - Codex auth file.
  */
 async function readAuth(path) {
-  let raw
+  const target = resolve(path)
+  let info
   try {
-    raw = await readFile(path, 'utf8')
+    info = await stat(target)
   } catch (error) {
     if (error && error.code === 'ENOENT') {
       throw new Error('Вход Codex не найден. Выполните codex login и повторите.')
     }
+    throw new Error('Не удалось прочитать вход Codex. Выполните codex login.')
+  }
+  if (!info.isFile()) {
+    throw new Error('Вход Codex не является обычным файлом. Выполните codex login.')
+  }
+  if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
+    throw new Error('Файл входа Codex принадлежит другому пользователю. Выполните codex login.')
+  }
+  if ((info.mode & 0o077) !== 0) {
+    throw new Error(`Файл входа Codex доступен другим пользователям (${(info.mode & 0o777).toString(8)}). Выполните chmod 600 ${target}.`)
+  }
+  let raw
+  try {
+    raw = await readFile(target, 'utf8')
+  } catch {
     throw new Error('Не удалось прочитать вход Codex. Выполните codex login.')
   }
   try {
@@ -193,48 +269,94 @@ async function readAuth(path) {
  * @returns {Promise<string>} the renewed access token.
  */
 async function refreshAccessToken(settings, signal) {
+  lastRefreshAttemptAt = Date.now()
   if (refreshInFlight === null) {
-    refreshInFlight = performRefresh(settings, signal).finally(() => {
+    // The shared refresh carries its own timeout: a caller that cancels must not
+    // fail the other dictation waiting on the same rotation.
+    refreshInFlight = performRefresh(settings).finally(() => {
       refreshInFlight = null
     })
   }
-  return await refreshInFlight
+  return await raceAbort(refreshInFlight, signal)
+}
+
+/**
+ * Await a shared promise but give up as soon as this caller cancels, without
+ * cancelling the work other callers are waiting for.
+ * @template T
+ * @param {Promise<T>} promise - shared work.
+ * @param {AbortSignal} signal - this caller's cancellation.
+ * @returns {Promise<T>} the result.
+ */
+function raceAbort(promise, signal) {
+  if (signal.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Transcription cancelled.'))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error('Transcription cancelled.'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      error => { signal.removeEventListener('abort', onAbort); reject(error) },
+    )
+  })
 }
 
 /**
  * @param {object} settings - resolved row configuration.
  * @param {AbortSignal} signal - caller cancellation.
  */
-async function performRefresh(settings, signal) {
+async function performRefresh(settings) {
   const auth = await readAuth(settings.authFile)
   const stored = auth?.tokens ?? {}
   const refreshToken = typeof stored.refresh_token === 'string' ? stored.refresh_token : ''
   if (refreshToken === '') {
     throw new Error('Вход Codex просрочен. Выполните codex login и повторите.')
   }
-  const response = await fetch(OAUTH_TOKEN_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-    body: new URLSearchParams({
-      grant_type: 'refresh_token',
-      refresh_token: refreshToken,
-      client_id: OAUTH_CLIENT_ID,
-    }),
-    signal: withTimeout(signal, 30000),
-  })
+  let response
+  try {
+    response = await fetch(OAUTH_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+        client_id: OAUTH_CLIENT_ID,
+      }),
+      signal: AbortSignal.timeout(30000),
+    })
+  } catch {
+    throw new Error('Нет соединения с OpenAI. Проверьте сеть и повторите.')
+  }
   if (!response.ok) {
     if (response.status === 400 || response.status === 401 || response.status === 403) {
       throw new Error('Вход Codex истёк. Выполните codex login и повторите.')
     }
     throw new Error(`Обновление входа Codex не удалось (${response.status}). Повторите позже.`)
   }
-  const payload = await response.json()
+  let payload
+  try {
+    payload = await response.json()
+  } catch {
+    throw new Error('Обновление входа Codex вернуло неожиданный ответ. Повторите позже.')
+  }
   const access = typeof payload?.access_token === 'string' ? payload.access_token : ''
   if (access === '') throw new Error('Обновление входа Codex не вернуло токен. Выполните codex login.')
   const nextRefresh = typeof payload?.refresh_token === 'string' && payload.refresh_token !== ''
     ? payload.refresh_token
     : refreshToken
-  await persistTokens(settings.authFile, auth, { access_token: access, refresh_token: nextRefresh })
+  let persisted
+  try {
+    persisted = await persistTokens(settings.authFile, auth, { access_token: access, refresh_token: nextRefresh })
+  } catch {
+    // The rotation already happened; the file keeps the old pair, so say what is
+    // actually wrong instead of surfacing EACCES from the write.
+    throw new Error('Не удалось сохранить обновлённый вход Codex. Проверьте права на ~/.codex/auth.json или выполните codex login.')
+  }
+  if (persisted !== undefined && persisted.adopted === true) {
+    // Another client rotated the grant first; its access token is the valid one.
+    const current = await readAuth(settings.authFile)
+    const adopted = current?.tokens?.access_token
+    if (typeof adopted === 'string' && adopted !== '') return adopted
+  }
   return access
 }
 
@@ -246,14 +368,52 @@ async function performRefresh(settings, signal) {
  * @param {{ access_token: string, refresh_token: string }} tokens - renewed pair.
  */
 async function persistTokens(path, auth, tokens) {
+  const target = resolve(path)
+  // A symlinked sign-in would be replaced by a regular file, silently forking the
+  // credential away from the file the Codex clients use.
+  let info
+  try {
+    info = await stat(target)
+  } catch {
+    info = undefined
+  }
+  const latest = info === undefined ? auth : await readStoredTokens(target)
+  // The refresh token is single-use and rotates: if someone else (the Codex CLI, a
+  // second DSH process) rotated it while this request was in flight, overwriting the
+  // file with our older snapshot would discard their pair and sign every client out.
+  if (latest !== undefined && latest !== auth?.tokens?.refresh_token) {
+    return { adopted: true, tokens: latest }
+  }
   const next = {
     ...auth,
     tokens: { ...(auth?.tokens ?? {}), ...tokens },
     last_refresh: new Date().toISOString(),
   }
-  const temporary = `${path}.dsh-${process.pid}.tmp`
-  await writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
-  await rename(temporary, path)
+  const temporary = `${target}.dsh-${process.pid}.tmp`
+  try {
+    await writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600, flag: 'wx' })
+    await rename(temporary, target)
+    return { adopted: false }
+  } catch (error) {
+    await unlink(temporary).catch(() => {})
+    throw error
+  }
+}
+
+/**
+ * Read only the stored token fields without going through the full validation, so a
+ * refresh can compare the file before overwriting it.
+ * @param {string} path - Codex auth file.
+ * @returns {Promise<string | undefined>} the refresh token currently on disk.
+ */
+async function readStoredTokens(path) {
+  try {
+    const parsed = JSON.parse(await readFile(path, 'utf8'))
+    const token = parsed?.tokens?.refresh_token
+    return typeof token === 'string' ? token : undefined
+  } catch {
+    return undefined
+  }
 }
 
 // ------------------------------------------------------------------ realtime
@@ -271,7 +431,11 @@ async function mintClientSecret(settings, token, language, signal) {
   let response = await mintRequest(token, session, signal)
   if (response.status === 401) {
     // The access token can be revoked before its claim expires (a new sign-in
-    // elsewhere). Renew once, then retry with the fresh token.
+    // elsewhere). Renew once, then retry — but a systematically rejected token must
+    // not rotate the user's refresh token on every single dictation.
+    if (Date.now() - lastRefreshAttemptAt < REFRESH_COOLDOWN_MS) {
+      throw new Error('OpenAI не принял вход Codex. Повторите через минуту или выполните codex login.')
+    }
     const renewed = await refreshAccessToken(settings, signal)
     response = await mintRequest(renewed, session, signal)
   }
@@ -291,13 +455,19 @@ async function mintClientSecret(settings, token, language, signal) {
   return secret
 }
 
-function mintRequest(token, session, signal) {
-  return fetch(CLIENT_SECRETS_URL, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session }),
-    signal: withTimeout(signal, 30000),
-  })
+async function mintRequest(token, session, signal) {
+  try {
+    return await fetch(CLIENT_SECRETS_URL, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session }),
+      signal: withTimeout(signal, 30000),
+    })
+  } catch (error) {
+    if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Transcription cancelled.')
+    // A transport failure otherwise surfaces as the runtime's English `TypeError`.
+    throw new Error('Нет соединения с OpenAI. Проверьте сеть и повторите.')
+  }
 }
 
 /**
@@ -311,11 +481,13 @@ function transcriptionSession(settings, language) {
   if (language !== '') {
     // `gpt-live-transcribe` and `gpt-transcribe` take the plural `languages`
     // field; the older `gpt-4o-*` and Whisper models take the singular one.
-    if (/^(whisper|gpt-4o)/.test(settings.model)) transcription.language = language
+    if (/^(whisper|gpt-4o|gpt-realtime-whisper)/.test(settings.model)) transcription.language = language
     else transcription.languages = [language]
   }
-  // Latency/accuracy trade-off; `gpt-transcribe` rejects it explicitly.
-  if (settings.delay !== '' && !/^gpt-transcribe/.test(settings.model)) transcription.delay = settings.delay
+  // The latency hint is a live-model feature; sending it to any other model is
+  // rejected by the endpoint (and used to turn into a silent partial transcript).
+  const LIVE_DELAY_MODELS = /^(gpt-live-transcribe|gpt-realtime-whisper)/
+  if (settings.delay !== '' && LIVE_DELAY_MODELS.test(settings.model)) transcription.delay = settings.delay
   const prompt = settings.prompt ?? (language === 'ru' ? DEFAULT_PROMPT : '')
   if (prompt !== '') transcription.prompt = prompt
   // Opt-in vocabulary hints; empty by default so recognition stays context-driven.
@@ -350,7 +522,8 @@ function transcriptionSession(settings, language) {
  */
 async function transcribeOverRealtime(settings, secret, pcm, options) {
   const { audioSeconds, language, signal } = options
-  const timeoutMs = Math.max(45000, Math.round(audioSeconds * 1500) + 45000)
+  const stallMs = Math.max(20_000, settings.chunkSeconds * 2000)
+  const timeoutMs = Math.max(45_000, Math.round(audioSeconds * 1500) + 45_000, stallMs + 15_000)
   const collector = createCollector()
   const socket = new WebSocket(REALTIME_WS_URL, ['realtime', `openai-insecure-api-key.${secret}`])
   const abort = () => {
@@ -384,21 +557,34 @@ async function transcribeOverRealtime(settings, secret, pcm, options) {
       signal.throwIfAborted()
       if (collector.error !== null) break
       for (let offset = 0; offset < piece.length; offset += SUB_CHUNK_BYTES) {
+        // Throttle on the socket's own queue instead of a fixed delay: a 10-minute
+        // recording used to add ~3 s of self-inflicted sending time, and a slow link
+        // would still push the whole recording into the queue.
+        while (socket.bufferedAmount > MAX_BUFFERED_BYTES) {
+          signal.throwIfAborted()
+          if (collector.error !== null) break
+          await sleep(20)
+        }
         socket.send(
           JSON.stringify({
             type: 'input_audio_buffer.append',
             audio: piece.subarray(offset, offset + SUB_CHUNK_BYTES).toString('base64'),
           }),
         )
-        await sleep(5)
       }
       socket.send(JSON.stringify({ type: 'input_audio_buffer.commit' }))
       commits += 1
     }
-    await awaitTranscripts(collector, commits, timeoutMs, signal)
+    await awaitTranscripts(collector, commits, timeoutMs, signal, stallMs)
+    // A failed fragment means part of the dictation has no transcript at all; the
+    // user must not receive the remaining words as if they were the whole message.
+    if (collector.failed.size > 0) {
+      const [itemId, reason] = collector.failed.entries().next().value
+      throw new Error(`OpenAI не расшифровал часть записи (${itemId}): ${reason}. Повторите попытку.`)
+    }
+    if (collector.error !== null) throw new Error(collector.error)
     const text = collectorText(collector)
-    if (text === '' && collector.error !== null) throw new Error(collector.error)
-    if (text === '' && collector.closed) {
+    if (text === '' && collector.closed && collector.pending.length > 0) {
       throw new Error(`Соединение с OpenAI закрылось (${collector.closeCode}). Повторите попытку.`)
     }
     return text
@@ -410,6 +596,21 @@ async function transcribeOverRealtime(settings, secret, pcm, options) {
       // Already closed.
     }
   }
+}
+
+/**
+ * Whether the recording carries no usable speech energy.
+ *
+ * A peak this low cannot be speech after the recorder's own normalization; sending it
+ * would open a session, cost a request, and wait out the no-progress timeout.
+ * @param {Buffer} pcm - PCM16 mono.
+ * @returns {boolean} true when every sample is near digital silence.
+ */
+function isSilent(pcm) {
+  for (let offset = 0; offset + 1 < pcm.length; offset += 2) {
+    if (Math.abs(pcm.readInt16LE(offset)) > 64) return false
+  }
+  return true
 }
 
 /**
@@ -472,24 +673,29 @@ function quietSplitPoint(pcm, from, to) {
  * @param {number} timeoutMs - overall deadline.
  * @param {AbortSignal} signal - caller cancellation.
  */
-async function awaitTranscripts(collector, commits, timeoutMs, signal) {
+async function awaitTranscripts(collector, commits, timeoutMs, signal, stallMs) {
   const deadline = Date.now() + timeoutMs
+  const stall = Math.max(20_000, Number.isFinite(stallMs) ? stallMs : 0)
   let lastProgress = ''
   let lastProgressAt = Date.now()
   while (Date.now() < deadline) {
     signal.throwIfAborted()
-    if (collector.error !== null) return
+    if (collector.error !== null) throw new Error(collector.error)
     if (collector.pending.length === 0 && collector.settled >= commits) return
     if (collector.closed) return
     const progress = `${collector.order.length}:${collector.settled}`
     if (progress !== lastProgress) {
       lastProgress = progress
       lastProgressAt = Date.now()
-    } else if (Date.now() - lastProgressAt > 20000) {
-      // Events stopped arriving: keep what was already transcribed.
-      return
+    } else if (Date.now() - lastProgressAt > stall) {
+      // Returning here would report a truncated dictation as success; a dictation
+      // tool that silently loses words is worse than one that reports an error.
+      throw new Error('OpenAI не ответил вовремя: расшифровка не завершена. Повторите попытку.')
     }
     await sleep(50)
+  }
+  if (collector.pending.length > 0) {
+    throw new Error('OpenAI не ответил вовремя: расшифровка не завершена. Повторите попытку.')
   }
 }
 
@@ -529,29 +735,63 @@ function waitForOpen(socket, signal) {
   })
 }
 
+/** Upper bound on one transcript: a 10-minute dictation is far below this. */
+const MAX_TRANSCRIPT_CHARS = 100_000
+
+/**
+ * Normalize server-provided transcript text: drop control characters (an ANSI
+ * escape in a transcript would reach the composer and the logs) and collapse runs
+ * of whitespace.
+ * @param {string} text - raw transcript.
+ * @returns {string} clean single-line text.
+ */
+function cleanTranscript(text) {
+  return text
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_TRANSCRIPT_CHARS)
+}
+
 /**
  * Accumulate fragment transcripts, keyed by the item id their commit reported.
  */
 function createCollector() {
   return {
-    /** @type {string[]} */ order: [],
+    /** @type {string[]} */ arrival: [],
+    /** @type {Set<string>} */ arrivalSeen: new Set(),
+    /** @type {Map<string, string | null>} */ previousOf: new Map(),
     /** @type {Map<string, string>} */ byId: new Map(),
+    /** @type {Map<string, string>} */ failed: new Map(),
     /** @type {string[]} */ unmatched: [],
     /** @type {string | null} */ error: null,
     closed: false,
     closeCode: 0,
+    /** Add an item id to the arrival list and the previous_item_id chain. */
+    remember(itemId, previousId) {
+      if (typeof itemId !== 'string' || itemId === '') return
+      if (!this.arrivalSeen.has(itemId)) {
+        this.arrivalSeen.add(itemId)
+        this.arrival.push(itemId)
+      }
+      if (!this.previousOf.has(itemId)) {
+        this.previousOf.set(itemId, typeof previousId === 'string' && previousId !== '' ? previousId : null)
+      }
+    },
     handle(event) {
       const type = typeof event?.type === 'string' ? event.type : ''
       if (type === 'input_audio_buffer.committed') {
-        const itemId = event.item_id
-        if (typeof itemId === 'string' && itemId !== '' && !this.order.includes(itemId)) this.order.push(itemId)
+        this.remember(event.item_id, event.previous_item_id)
         return
       }
       if (type === 'conversation.item.input_audio_transcription.completed') {
         const itemId = event.item_id
-        const text = typeof event.transcript === 'string' ? event.transcript.trim() : ''
+        const text = typeof event.transcript === 'string' ? cleanTranscript(event.transcript) : ''
         if (typeof itemId === 'string' && itemId !== '') {
-          if (this.order.includes(itemId) && text !== '') this.byId.set(itemId, text)
+          // An empty transcript is a settled item: the audio was silence. Not
+          // recording it left the item pending until the stall timeout.
+          this.byId.set(itemId, text)
+          this.remember(itemId, undefined)
         } else if (text !== '') {
           this.unmatched.push(text)
         }
@@ -559,28 +799,61 @@ function createCollector() {
       }
       if (type === 'conversation.item.input_audio_transcription.failed') {
         const itemId = event.item_id
-        if (typeof itemId === 'string' && itemId !== '' && !this.byId.has(itemId)) this.byId.set(itemId, '')
+        const detail = event.error
+        const message = typeof detail?.message === 'string' && detail.message.trim() !== ''
+          ? cleanTranscript(detail.message).slice(0, 200)
+          : 'OpenAI не расшифровал фрагмент'
+        if (typeof itemId === 'string' && itemId !== '') {
+          this.failed.set(itemId, message)
+          this.remember(itemId, undefined)
+        } else {
+          this.error = this.error ?? `OpenAI: ${message}`
+        }
         return
       }
       if (type === 'error') {
         const detail = event.error
         const raw = typeof detail?.message === 'string' ? detail.message : 'неизвестная ошибка'
-        const message = raw.replace(/\s+/g, ' ').slice(0, 120)
+        const message = raw.replace(/\s+/g, ' ').trim().slice(0, 120)
         this.error = this.error ?? `OpenAI: ${message}`
       }
     },
+    /**
+     * Committed items in audio order.
+     *
+     * The API reports each commit with `previous_item_id`, which chains the items
+     * exactly as they were appended. Arrival order is not guaranteed, and sorting by
+     * arrival would reorder the words of the transcript, so the chain is walked from
+     * whichever item has no recorded predecessor. Items whose predecessor is unknown
+     * (a lost event) are appended in arrival order.
+     * @returns {string[]} item ids in audio order.
+     */
+    get order() {
+      const ordered = []
+      const seen = new Set()
+      let current = this.arrival.find((itemId) => (this.previousOf.get(itemId) ?? null) === null)
+      while (typeof current === 'string' && !seen.has(current)) {
+        seen.add(current)
+        ordered.push(current)
+        current = this.arrival.find((itemId) => this.previousOf.get(itemId) === current)
+      }
+      for (const itemId of this.arrival) if (!seen.has(itemId)) ordered.push(itemId)
+      return ordered
+    },
     get pending() {
-      return this.order.filter((itemId) => !this.byId.has(itemId))
+      return this.order.filter((itemId) => !this.byId.has(itemId) && !this.failed.has(itemId))
     },
     get settled() {
-      return this.order.filter((itemId) => this.byId.has(itemId)).length + this.unmatched.length
+      return this.order.filter((itemId) => this.byId.has(itemId) || this.failed.has(itemId)).length + this.unmatched.length
     },
   }
 }
 
 function collectorText(collector) {
-  const parts = collector.order.map((itemId) => collector.byId.get(itemId)).filter((text) => typeof text === 'string' && text !== '')
-  return [...parts, ...collector.unmatched].join(' ').trim()
+  const parts = collector.order
+    .map((itemId) => collector.byId.get(itemId))
+    .filter((text) => typeof text === 'string' && text !== '')
+  return [...parts, ...collector.unmatched].join(' ').trim().slice(0, MAX_TRANSCRIPT_CHARS)
 }
 
 // ------------------------------------------------------------------ audio
@@ -608,7 +881,8 @@ function parseWav(bytes) {
     const id = ascii(offset, 4)
     const size = view.getUint32(offset + 4, true)
     const body = offset + 8
-    if (id === 'fmt ' && body + 16 <= bytes.byteLength) {
+    // A short `fmt ` chunk would otherwise be read out of the following chunk's bytes.
+    if (id === 'fmt ' && size >= 16 && body + 16 <= bytes.byteLength) {
       format = {
         bits: view.getUint16(body + 14, true),
         channels: view.getUint16(body + 2, true),
@@ -701,5 +975,34 @@ function withTimeout(signal, milliseconds) {
 
 function sleep(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds))
+}
+
+/**
+ * Pure helpers exported for the unit tests: they are the parts of the plugin that
+ * can be checked without a Host, a microphone, or OpenAI.
+ */
+export const internals = {
+  DEFAULT_MODEL,
+  DEFAULT_CHUNK_SECONDS,
+  DEFAULT_PROMPT,
+  REALTIME_RATE,
+  MIN_COMMIT_BYTES,
+  LANGUAGES,
+  resolveSettings,
+  transcriptionSession,
+  parseWav,
+  toRealtimePcm,
+  resample,
+  splitIntoFragments,
+  quietSplitPoint,
+  createCollector,
+  collectorText,
+  jwtExpiresAt,
+  withTimeout,
+  parseEvent,
+  isSilent,
+  readAuth,
+  persistTokens,
+  cleanTranscript,
 }
 

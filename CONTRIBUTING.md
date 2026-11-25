@@ -58,3 +58,11 @@ recomposition, not when a file is saved; toggling the bundle is the fastest way 
 Use the bug report template and include: DSH version, OS, the exact error text from the recording
 toolbar, and whether the bundle row is active. Never paste `~/.codex/auth.json` or any part of a
 token; the file contains a live credential.
+
+
+## Never publish real dictation
+
+Recognition changes are easiest to review with before/after transcripts. Use synthetic speech
+(for example macOS `say` output written to a file) or short invented phrases. Do not paste a
+transcript of your own or anyone else's real recording into an issue, a PR, or a commit: dictated
+speech is private data, and this repository is public.

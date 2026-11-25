@@ -59,20 +59,23 @@ subscription sign-in it finds on the host and never needs an API key.
 3. `POST https://api.openai.com/v1/realtime/client_secrets` with
    `Authorization: Bearer <access token>` and a transcription session body. The response carries
    `value`, a short-lived Realtime client secret.
-4. Connect `wss://api.openai.com/v1/realtime` and authenticate with the browser-style subprotocol
+4. Connect `wss://api.openai.com/v1/realtime?intent=transcription` and authenticate with the browser-style
+   subprotocol
    `openai-insecure-api-key.<secret>`. The Node WebSocket client used by DSH cannot set an
    `Authorization` header on the handshake, and this subprotocol is the supported alternative.
-5. A `401` while minting is retried once after a forced refresh: a token can be revoked before its
-   claim expires when the user signs in elsewhere.
+5. A `401` while minting is retried once after a forced refresh: a token can be revoked before its claim
+   expires when the user signs in elsewhere. At most one refresh is attempted per minute, so a
+   systematically rejected token cannot rotate the user's sign-in on every dictation.
 
 Refresh tokens are single-use and rotate. A second presentation revokes the grant, which would also
 sign other Codex clients out. The plugin therefore:
 
-- keeps one in-flight refresh promise, so concurrent transcriptions share one request;
-- re-reads the file after refreshing, so a token rotated by the Codex CLI in parallel is adopted
-  instead of replayed;
-- writes the rotated pair back atomically (`0600`, temp file + rename) with the user's other fields
-  preserved.
+- keeps one in-flight refresh promise, so concurrent transcriptions share one request — and a caller
+  that cancels only cancels its own wait, not the shared rotation;
+- re-reads the file immediately before writing and only writes while it still holds the refresh token
+  that was presented; a pair rotated in the meantime by the Codex CLI is adopted instead of replayed;
+- writes the rotated pair atomically (`0600`, temp file + rename) with the user's other fields
+  preserved, and removes the temp file when the rename fails.
 
 A failed refresh surfaces as «Вход Codex истёк. Выполните codex login и повторите.» and the user signs
 in again.
@@ -83,11 +86,11 @@ in again.
 |---|---|
 | Source | Browser `MediaRecorder` + Web Audio, converted to 16 kHz mono PCM16 WAV |
 | Resampling | Linear interpolation to 24 kHz. The endpoint accepts only 24 kHz PCM for this path; the browser's rate is fixed by the Remote's validation |
-| Appends | 9600-byte PCM chunks (0.2 s), the size the OpenAI guide uses |
+| Appends | 48 000-byte PCM chunks (1 s) of base64 audio, throttled on `socket.bufferedAmount` (~256 KiB) instead of a fixed delay |
 | Fragments | `chunkSeconds` (25 s) by default, and each boundary moves to the quietest 20 ms window in the last 30% of the fragment — a cut inside a word makes both neighbouring transcripts repeat it |
 | Commits | One `input_audio_buffer.commit` per fragment, pipelined: the next fragment is sent while the previous transcript is still being produced |
 | Matching | `conversation.item.input_audio_transcription.completed` events are matched to the `item_id` reported by `input_audio_buffer.committed`; completion order is not guaranteed |
-| Timeout | `max(45 s, audioSeconds × 1.5 + 45 s)`; a 20 s stall with no new events returns what was transcribed |
+| Timeout | `max(45 s, audioSeconds × 1.5 + 45 s, chunkSeconds × 2 + 15 s)`; a stall with no new events (at least 20 s) is an **error**, never a truncated success |
 
 `gpt-transcribe` uses earlier transcribed turns as context, so a multi-fragment take keeps its names
 and terms. A whole-recording commit (`chunkSeconds: 600`) is the most accurate option but takes much
@@ -99,9 +102,11 @@ Bundle patches apply in profile selection order, and enabling a bundle appends i
 Voice Input is enabled *after* this bundle, its `defaultProvider: sensevoice-local` wins, but this
 bundle has disabled the SenseVoice row — the selection would name a provider that no longer exists.
 
-On activation the plugin therefore checks the selection: if it names no registered provider, the
-plugin sets `codex-realtime` through the speech service's own `configure()` (which persists in the
-profile). A valid selection is never overridden.
+One tick after activation the plugin therefore checks the selection. It repairs only an empty selection
+or one that names the shipped `sensevoice-local` recognizer this patch disables, because a registry read
+during `apply` is half-built and any other dead id belongs to another plugin. A working selection is
+never overridden; the repair goes through the speech service's own `configure()`, which persists in the
+profile, and it is cancelled if the bundle is disposed first.
 
 ## Limits
 
@@ -123,5 +128,7 @@ this plugin.
 
 The Voice Input toolbar renders the provider's error message verbatim in a single-line, ellipsized
 row, so the plugin throws short Russian sentences whose first words are actionable
-(`Вход Codex не найден…`, `Вход Codex истёк…`). Long English sentences with file paths would be
-clipped before the part the user needs.
+(`Вход Codex не найден…`, `Вход Codex истёк…`, `Нет соединения с OpenAI…`). Long English sentences with
+file paths would be clipped before the part the user needs. The only exception is a platform error the
+plugin cannot attribute, such as `EACCES` while reading the sign-in file; that surfaces as
+`Не удалось прочитать вход Codex. Выполните codex login.`

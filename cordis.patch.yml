@@ -6,8 +6,8 @@
     - id: speech-to-text-codex
       name: 'dsh-codex-stt'
       config:
-        # gpt-transcribe is the recorded-audio model: context-aware, no
-        # truncation on a long commit, measurably better on names and terms.
+        # Recorded-audio model. On the one 46 s synthetic sample in docs/quality.md
+        # it returned the complete tail marker; name accuracy came from the prompt.
         model: gpt-transcribe
         chunkSeconds: 25
 - id: speech-to-text
@@ -23,7 +23,8 @@
 - id: speech-to-text-sensevoice
   disabled: true
 # The Remote refuses recordings over its own limits; the defaults (2 minutes,
-# 4 MiB) are the reason a long dictation is cut. 10 minutes is the desktop cap.
+# 4 MiB) are the reason a long dictation is cut. 600 s is the cap this bundle
+# chooses; DSH itself has no separate desktop cap.
 - id: api-speech-to-text
   name: '@deepseek-ai/dsh-experimental-api-speech-to-text'
   config:

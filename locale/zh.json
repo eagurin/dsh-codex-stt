@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Codex 语音识别",
+    "description": "用 OpenAI Codex 通过你的 ChatGPT 订阅为 DeepSeek Harness 的「语音输入」转写麦克风录音：使用 Realtime 转写和录音模型 gpt-transcribe，不需要 Platform API 付费密钥。启用后请刷新页面：麦克风会出现在模型选择器和「发送」之间。点它、说话、再点「停止」，文字插入草稿。无需下载模型，一次录音最长 10 分钟。识别器和语言在「插件 → 语音输入」里选择；默认俄语，英文产品名保持拉丁字母。音频只发送给 OpenAI，不存储；唯一会写入本地的是即将过期时把更新后的登录令牌写回 Codex 登录文件。需要已有的 codex login 登录；本包会关闭本地 SenseVoice 识别器。",
+    "detail": "docs/DETAIL.md"
+  }
+}

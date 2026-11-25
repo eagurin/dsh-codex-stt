@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-stt",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "OpenAI Codex speech recognition for DeepSeek Harness: dictate into the composer on a ChatGPT/Codex subscription, no API key",
   "type": "module",
   "private": true,
@@ -28,7 +28,8 @@
     "voice-input"
   ],
   "engines": {
-    "dsh": ">=0.2.2-0"
+    "dsh": ">=0.2.2-0 <0.3.0",
+    "node": ">=22"
   },
   "exports": {
     ".": "./index.js",
@@ -44,14 +45,21 @@
     "README.md",
     "AGENTS.md",
     "CHANGELOG.md",
-    "docs"
+    "docs",
+    "SECURITY.md",
+    "test",
+    "scripts"
   ],
   "scripts": {
-    "check": "node --check index.js && node scripts/check.mjs"
+    "check": "node --check index.js && node scripts/check.mjs",
+    "test": "node --test test/"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
     }
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.19.0"
   }
 }

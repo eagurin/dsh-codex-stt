@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "Codex speech recognition",
-    "description": "Transcribes the Voice Input microphone with OpenAI Codex on your ChatGPT sign-in, using Realtime transcription and the recorded-audio model gpt-transcribe instead of a paid Platform API key. After enabling, reload the page: the microphone appears between the model selector and Send. Click it, speak, then click Stop to insert the text into the draft. No model download is needed, and one recording may last up to 10 minutes. Choose the recognizer or language in Plugins, Voice Input; Russian is the default and keeps English product names in Latin script. Audio goes only to OpenAI and nothing is stored. Requires an existing codex login sign-in; this bundle switches the local SenseVoice recognizer off."
+    "description": "Transcribes the Voice Input microphone with OpenAI Codex on your ChatGPT sign-in, using Realtime transcription and the recorded-audio model gpt-transcribe instead of a paid Platform API key. After enabling, reload the page: the microphone appears between the model selector and Send. Click it, speak, then click Stop to insert the text into the draft. No model download is needed, and one recording may last up to 10 minutes. Choose the recognizer or language in Plugins, Voice Input; Russian is the default and keeps English product names in Latin script. Audio goes only to OpenAI and nothing is stored; the only local write is a renewed sign-in token pair back into the Codex sign-in file when it is about to expire. Requires an existing codex login sign-in; this bundle switches the local SenseVoice recognizer off.",
+    "detail": "docs/DETAIL.md"
   }
 }

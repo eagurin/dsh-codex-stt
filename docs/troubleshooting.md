@@ -72,3 +72,10 @@ bundle to recompose, and try a short recording. See `docs/quality.md` for what e
 Open an issue with the exact toolbar text, the DSH version, the operating system, the output of
 `plugin_manager(action="list_plugins")` filtered to the `speech-*` entries, and the last few lines of
 the DSH log if the page showed a crash. Never include tokens or `auth.json` contents.
+
+| «Вход Codex не выполнен. Выполните codex login и повторите.» | Файл входа есть, но в нём нет access token (часто это вход по API-ключу) | `codex login` с входом ChatGPT |
+| «Обновление входа Codex не вернуло токен. Выполните codex login.» | Ответ на обновление токена пришёл без токена | `codex login` |
+| «Нет соединения с OpenAI. Проверьте сеть и повторите.» | Сеть или прокси не пускают `api.openai.com` / `auth.openai.com` | Проверить доступ и повторить |
+
+> Плагин читает и **перезаписывает** файл `authFile` при обновлении входа. Указывайте там только
+> Codex `auth.json`.

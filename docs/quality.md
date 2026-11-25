@@ -1,7 +1,10 @@
 # Quality notes
 
-The defaults in this bundle were chosen from measurements, not from a feeling. This page records the
-method, the numbers, and the trade-offs, so the next person can challenge them.
+The defaults in this bundle were chosen from a small experiment, not from a product benchmark. This
+page records the method, the numbers, and the trade-offs so the next person can challenge them — and
+names what the experiment does **not** establish. The recordings, the audio files, and the measuring
+harness are not committed; the numbers below come from the author's macOS machine with one synthetic
+voice.
 
 ## Method
 
@@ -15,8 +18,8 @@ method, the numbers, and the trade-offs, so the next person can challenge them.
     `TypeScript`, `PostgreSQL`;
   - **long** — 46 s, several sentences with a tail marker (“синий апельсин”) to detect truncation;
   - **dictation** — 60 s, a realistic Russian technical dictation with a tail marker.
-- Every run reported wall time and the transcript; term recall and the tail marker were checked
-  automatically.
+- Every run reported wall time and the transcript; term recall and the tail marker were checked by
+  hand (no harness is committed).
 - Synthetic speech is convenient but not representative: OpenAI itself warns against tuning from
   synthetic audio alone. Treat the table as *relative* evidence between configurations, and re-test
   with your own microphone and voice.
@@ -37,20 +40,23 @@ method, the numbers, and the trade-offs, so the next person can challenge them.
 
 Conclusions:
 
-- **The plural `languages` field matters.** `gpt-live-transcribe` documents `languages` and ignores
-  the singular `language`; sending the singular field left the language to detection and English
-  product names were transliterated (`openai кодекс`). The plugin now sends `languages` for the
-  transcription models and `language` only for the older `gpt-4o-*`/`whisper` ones.
-- **`delay` is not the accuracy knob it sounds like.** Higher values are documented as more context
-  for the *live* models; here they changed nothing measurable, and `gpt-transcribe` rejects the field
-  with `400` (“The 'delay' parameter is not supported for this model”). The plugin omits it for that
-  model.
-- **`gpt-transcribe` is the right model for recorded audio.** It is the model OpenAI positions for
-  completed recordings, and it handles product names better than the live model.
+- **The plural `languages` field mattered in this test.** With the singular field the language was
+  left to detection and English product names were transliterated (`openai кодекс`). The plugin sends
+  `languages` for the transcription models and `language` only for the older
+  `gpt-4o-*`/`whisper`/`gpt-realtime-whisper` ones. This is an observation from our runs, not a
+  quoted OpenAI statement.
+- **`delay` is not the accuracy knob it sounds like.** Higher values are meant for the *live* models;
+  here they changed nothing measurable, and `gpt-transcribe` rejected the field in our runs. The plugin
+  forwards `delay` only to the live transcription models.
+- **`gpt-transcribe` is the default here, not the winner by a margin.** On our table it returned the
+  complete tail marker where the live model also got the product names right; both still mangled
+  “Harness” until the prompt supplied context. The sample does not establish a general name-accuracy
+  advantage.
 - **`prompt` fixes Latin-script names at a fraction of the cost of `keywords`.** A one-sentence
   description of the recording (“Диктовка разработчика на русском с английскими терминами…”) was
   enough; a keyword list worked too but took 9.5 s instead of 5.5 s.
-- **Noise reduction did not help** clean microphone audio, so it stays off.
+- **Noise reduction did not help** clean microphone audio in a one-off experiment; the plugin has no
+  such option and never sends the field.
 
 `Harness` remained “Hornet/Hornis” without an explicit hint in the prompt or keywords. That is the
 `say` voice's pronunciation, not a general limitation; when the prompt named the context it came out
