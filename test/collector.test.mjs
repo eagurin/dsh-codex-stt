@@ -108,10 +108,18 @@ test('withTimeout aborts when either the caller or the timer fires', async () =>
   controller.abort(new Error('cancelled'))
   await assert.rejects(() => Promise.resolve().then(() => composed.throwIfAborted()), /cancelled/)
   const fast = withTimeout(new AbortController().signal, 10)
-  await assert.rejects(
-    () => new Promise((resolve, reject) => fast.addEventListener('abort', () => reject(fast.reason), { once: true })),
-    /abort/i,
-  )
+  // `AbortSignal.timeout` timers are unref'd and do not keep the event loop
+  // alive; without this interval the loop drains while the test is still
+  // awaiting the abort and the Node 22 test runner reports a pending promise.
+  const keepAlive = setInterval(() => {}, 5)
+  try {
+    await assert.rejects(
+      () => new Promise((resolve, reject) => fast.addEventListener('abort', () => reject(fast.reason), { once: true })),
+      /abort/i,
+    )
+  } finally {
+    clearInterval(keepAlive)
+  }
 })
 
 test('parseEvent accepts strings and binary frames and rejects junk', () => {
