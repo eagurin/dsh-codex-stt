@@ -4,6 +4,40 @@ All notable changes to this bundle are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] — 2026-12-04
+
+A transient OpenAI failure no longer discards the dictation.
+
+### Added
+
+- **Bounded progressive retry** of the recognition path: up to three attempts, 1 s then 3 s apart,
+  each on a fresh session with a freshly minted client secret. The audio is already fully in memory,
+  so only the sign-in, secret minting, and WebSocket work repeat; WAV parsing and the silence checks
+  stay outside the loop. The backoff is abortable, and cancellation is never retried.
+- Explicit error classification at every throw site: transient network/OpenAI failures are retried;
+  sign-in, input, cancellation, and unknown errors fail fast on the first attempt; an exhausted retry
+  surfaces the last short Russian message verbatim.
+
+### Fixed
+
+- A session that closed before every committed fragment had its transcript could return a partial
+  (or empty) text as success. An incomplete close is now a retryable failure, and success still
+  requires every committed fragment to have its transcript.
+- An upload whose send queue never drains (a half-open connection) could wait forever without
+  reaching the retry loop; a bounded no-drain stall now fails retryably.
+- A transport failure while refreshing the token is no longer retried: the refresh token is
+  single-use, the response may have been lost after it was consumed, and a replay could revoke the
+  whole grant. `codex login` is the recovery.
+- Realtime `error` events keep the server classification: `server_error` and rate-limit errors are
+  retried on a fresh session, `invalid_request_error` (for example a wrong `model`) fails fast.
+- A `400` while minting the client secret now points at the `model` setting instead of "repeat later".
+
+### Changed
+
+- CI runs the test runner on explicit test files: Node 22.23 on the hosted runners no longer resolves
+  a bare `test/` directory argument. One test keeps the event loop alive while awaiting an unref'd
+  `AbortSignal.timeout`, which the changed runner image exposed.
+
 ## [0.3.0] — 2026-11-25
 
 Hardening release after five independent reviews: code, security, DSH contract, clean-room install,

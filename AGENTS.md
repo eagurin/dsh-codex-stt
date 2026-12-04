@@ -47,7 +47,7 @@ and it never prints token values.
 1. Install the bundle from Git:
 
    ```text
-   plugin_manager(action="install_bundle", target="git+https://github.com/eagurin/dsh-codex-stt.git#v0.3.0")
+   plugin_manager(action="install_bundle", target="git+https://github.com/eagurin/dsh-codex-stt.git#v0.4.0")
    ```
 
    Pin the tag: an unpinned URL installs whatever `main` contains next, and this plugin reads and

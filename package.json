@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-stt",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "OpenAI Codex speech recognition for DeepSeek Harness: dictate into the composer on a ChatGPT/Codex subscription, no API key",
   "type": "module",
   "private": true,

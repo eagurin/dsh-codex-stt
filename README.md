@@ -29,7 +29,7 @@ This bundle overrides rows that the Voice Input bundle creates, so **Voice Input
 
 1. Open **Plugins** in the sidebar and enable **Voice input** if it is switched off.
 2. Choose **Add plugin**, paste
-   `git+https://github.com/eagurin/dsh-codex-stt.git#v0.3.0`, and confirm. Pin the tag: the plugin
+   `git+https://github.com/eagurin/dsh-codex-stt.git#v0.4.0`, and confirm. Pin the tag: the plugin
    reads and rewrites a live ChatGPT credential, so a moving branch is not acceptable.
 3. Choose **Enable now** if the manager asks; a git-URL install does not switch the bundle on by
    itself.
@@ -51,7 +51,7 @@ and `~` are refused).
 Paste this into a DeepSeek Harness session that has the `plugin_manager` tool:
 
 ```text
-Install git+https://github.com/eagurin/dsh-codex-stt.git#v0.3.0 into my DeepSeek Harness profile.
+Install git+https://github.com/eagurin/dsh-codex-stt.git#v0.4.0 into my DeepSeek Harness profile.
 Enable the Voice Input bundle first, then this one. Follow the repository's AGENTS.md, verify the
 installed rows, then tell me what changed, how to use the microphone, the limitations, and how to
 remove it.
@@ -180,7 +180,7 @@ and cannot repair the selection. Nothing under `~/.codex` is deleted.
 ## Development
 
 ```bash
-git clone --branch v0.3.0 --depth 1 https://github.com/eagurin/dsh-codex-stt.git
+git clone --branch v0.4.0 --depth 1 https://github.com/eagurin/dsh-codex-stt.git
 cd dsh-codex-stt
 
 node --check index.js && node scripts/check.mjs   # gates
@@ -208,7 +208,7 @@ ChatGPT/Codex, без ключа Platform API и без скачивания м�
 
 **Установка.** Слои патчей применяются в порядке выбора бандлов, поэтому сначала включите
 **Голосовой ввод** в разделе **Плагины**, и только потом добавьте этот бандл: **Плагины →
-Добавить плагин**, вставьте `git+https://github.com/eagurin/dsh-codex-stt.git#v0.3.0` и включите
+Добавить плагин**, вставьте `git+https://github.com/eagurin/dsh-codex-stt.git#v0.4.0` и включите
 **Распознавание речи Codex**. После включения перезагрузите страницу (⌘R / Ctrl+R). Если этот бандл
 поставлен раньше «Голосового ввода», его переопределения пропускаются — выключите и снова включите
 **Распознавание речи Codex** уже после включения «Голосового ввода».
