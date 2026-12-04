@@ -59,6 +59,32 @@ test('the first error is kept and trimmed', () => {
   assert.equal(collector.error, 'OpenAI: line one line two')
 })
 
+test('a session error keeps the server classification', () => {
+  const server = createCollector()
+  server.handle({ type: 'error', error: { type: 'server_error', message: 'boom' } })
+  assert.equal(server.errorRetryable, true)
+
+  const limited = createCollector()
+  limited.handle({ type: 'error', error: { type: 'rate_limit_error', code: 'rate_limit_exceeded', message: 'slow down' } })
+  assert.equal(limited.errorRetryable, true)
+
+  const permanent = createCollector()
+  permanent.handle({ type: 'error', error: { type: 'invalid_request_error', message: 'bad model' } })
+  assert.equal(permanent.error, 'OpenAI: bad model')
+  assert.equal(permanent.errorRetryable, false)
+
+  const unknown = createCollector()
+  unknown.handle({ type: 'error', error: { message: 'no type' } })
+  assert.equal(unknown.errorRetryable, false)
+
+  // The first error decides both the message and the classification.
+  const mixed = createCollector()
+  mixed.handle({ type: 'error', error: { type: 'invalid_request_error', message: 'first' } })
+  mixed.handle({ type: 'error', error: { type: 'server_error', message: 'second' } })
+  assert.equal(mixed.error, 'OpenAI: first')
+  assert.equal(mixed.errorRetryable, false)
+})
+
 test('unknown and malformed events are ignored', () => {
   const collector = createCollector()
   for (const event of [null, {}, { type: 'something.else' }, { type: 'error' }, { type: 'error', error: {} }]) {
@@ -82,10 +108,18 @@ test('withTimeout aborts when either the caller or the timer fires', async () =>
   controller.abort(new Error('cancelled'))
   await assert.rejects(() => Promise.resolve().then(() => composed.throwIfAborted()), /cancelled/)
   const fast = withTimeout(new AbortController().signal, 10)
-  await assert.rejects(
-    () => new Promise((resolve, reject) => fast.addEventListener('abort', () => reject(fast.reason), { once: true })),
-    /abort/i,
-  )
+  // `AbortSignal.timeout` timers are unref'd and do not keep the event loop
+  // alive; without this interval the loop drains while the test is still
+  // awaiting the abort and the Node 22 test runner reports a pending promise.
+  const keepAlive = setInterval(() => {}, 5)
+  try {
+    await assert.rejects(
+      () => new Promise((resolve, reject) => fast.addEventListener('abort', () => reject(fast.reason), { once: true })),
+      /abort/i,
+    )
+  } finally {
+    clearInterval(keepAlive)
+  }
 })
 
 test('parseEvent accepts strings and binary frames and rejects junk', () => {

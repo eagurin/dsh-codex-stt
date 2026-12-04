@@ -22,4 +22,4 @@ jobs:
       - name: Manifest, patch, locales, and docs
         run: node scripts/check.mjs
       - name: Unit tests
-        run: node --test test/
+        run: node --test test/*.test.mjs

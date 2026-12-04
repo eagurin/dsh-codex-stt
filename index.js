@@ -12,8 +12,13 @@
  * (`~/.codex/auth.json`, `auth_mode: chatgpt`) is exchanged for a short-lived
  * Realtime client secret, so no API key and no separate login are involved.
  *
- * Audio is transcribed only by OpenAI, is never stored here, and each recording
- * is sent once for one transcript.
+ * Audio is transcribed only by OpenAI and is never stored here. A transient
+ * failure (a dropped or early-closed socket, a stalled session, an upload that
+ * stops draining, a failed fragment, a server/rate-limit error event, a 429/5xx
+ * while minting the session secret) is retried up to two times, each attempt on
+ * a fresh session, because the recording is already in memory. Auth, input,
+ * cancellation, permanent request errors, and a failed token refresh are not
+ * retried; the last error message is shown verbatim.
  */
 import { readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -65,6 +70,14 @@ const MAX_BUFFERED_BYTES = 256 * 1024
 /** Very short tails add a commit with almost no audio; they join the previous fragment. */
 const MIN_COMMIT_BYTES = Math.round(REALTIME_RATE * 2 * 0.1)
 const REFRESH_SKEW_SECONDS = 120
+/**
+ * Bounded retry of the recognition path. The recording is already fully in
+ * memory, so only the auth/session/WebSocket work repeats; 1 s and then 3 s
+ * between attempts keeps an intermittent OpenAI failure from discarding the
+ * whole dictation without hammering the endpoint.
+ */
+const RETRY_ATTEMPTS = 3
+const RETRY_BACKOFF_MS = [1000, 3000]
 
 /**
  * Accepted language hints. `auto` omits the hint and lets the model detect it.
@@ -85,6 +98,24 @@ let refreshInFlight = null
 /** Last time this process asked the token endpoint; a systemic 401 must not rotate on every attempt. */
 let lastRefreshAttemptAt = 0
 const REFRESH_COOLDOWN_MS = 60_000
+
+/**
+ * Read by `transcribe` at call time. The unit tests override it to shrink the
+ * delays and the attempt count; there is deliberately no user-facing config for
+ * this (CONTRIBUTING.md asks for a quality note on every new option).
+ */
+const retryPolicy = {
+  attempts: RETRY_ATTEMPTS,
+  backoffMs: [...RETRY_BACKOFF_MS],
+}
+
+/**
+ * Read by `transcribeOverRealtime` at call time as the bound for a send-side
+ * backpressure wait that makes no drain progress. `null` derives the bound from
+ * the attempt's stall timeout; the unit tests override it to milliseconds. There
+ * is deliberately no user-facing config for this.
+ */
+const uploadStallHook = { milliseconds: null }
 
 /**
  * Register the recognizer with the live speech service.
@@ -168,6 +199,12 @@ function resolveSettings(config) {
 
 /**
  * Recognize one complete Voice Input recording.
+ *
+ * WAV parsing and the silence checks happen once, outside the retry loop: the
+ * audio never changes, so only the network/session work repeats. Each attempt
+ * re-reads the sign-in file and mints a fresh Realtime client secret; a stale
+ * session is not reused. Auth, input, and cancellation errors are rethrown on
+ * the first attempt, and an exhausted retry surfaces the last error unchanged.
  * @param {object} settings - resolved row configuration.
  * @param {{ audio: Uint8Array, language: string }} input - canonical WAV bytes and language hint.
  * @param {AbortSignal} signal - caller cancellation.
@@ -178,7 +215,7 @@ async function transcribe(settings, input, signal) {
   const startedAt = Date.now()
   const audio = parseWav(input.audio)
   const audioSeconds = audio.frames / audio.sampleRate
-  if (audio.frames === 0) throw new Error('Запись пустая: в файле нет звука.')
+  if (audio.frames === 0) throw fatalError('Запись пустая: в файле нет звука.')
   if (audio.frames < audio.sampleRate * 0.1) {
     return { text: '', audioSeconds, inferenceSeconds: 0 }
   }
@@ -187,12 +224,24 @@ async function transcribe(settings, input, signal) {
   // the recorder can produce a key-press with no speech.
   if (isSilent(pcm)) return { text: '', audioSeconds, inferenceSeconds: 0 }
   const language = typeof input.language === 'string' && input.language !== 'auto' ? input.language : ''
-  const token = await accessToken(settings, signal)
-  const secret = await mintClientSecret(settings, token, language, signal)
-  const realtimeStartedAt = Date.now()
-  const text = await transcribeOverRealtime(settings, secret, pcm, { audioSeconds, language, signal })
-  // Time spent in the transcription session itself, not auth and secret minting.
-  return { text, audioSeconds, inferenceSeconds: (Date.now() - realtimeStartedAt) / 1000, setupSeconds: (realtimeStartedAt - startedAt) / 1000 }
+  const attempts = Math.max(1, retryAttempts())
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      signal.throwIfAborted()
+      const token = await accessToken(settings, signal)
+      const secret = await mintClientSecret(settings, token, language, signal)
+      const realtimeStartedAt = Date.now()
+      const text = await transcribeOverRealtime(settings, secret, pcm, { audioSeconds, language, signal })
+      // Time spent in the transcription session itself, not auth and secret minting.
+      return { text, audioSeconds, inferenceSeconds: (Date.now() - realtimeStartedAt) / 1000, setupSeconds: (realtimeStartedAt - startedAt) / 1000 }
+    } catch (error) {
+      // Cancellation is never retried; neither is anything not explicitly marked
+      // transient (the conservative default for an unknown error).
+      if (isCancellation(error, signal)) throw error
+      if (!isRetryable(error) || attempt >= attempts) throw error
+      await waitBeforeRetry(attempt, signal)
+    }
+  }
 }
 
 // ------------------------------------------------------------------ credentials
@@ -207,12 +256,12 @@ async function accessToken(settings, signal) {
   const auth = await readAuth(settings.authFile)
   const current = auth?.tokens?.access_token
   if (typeof current !== 'string' || current === '') {
-    throw new Error('Вход Codex не выполнен. Выполните codex login и повторите.')
+    throw fatalError('Вход Codex не выполнен. Выполните codex login и повторите.')
   }
   // A token with whitespace or control characters would be echoed back by fetch's
   // header validation, putting the value into the visible error; refuse it first.
   if (!/^[A-Za-z0-9._~+/-]+=*$/.test(current)) {
-    throw new Error('Файл входа Codex содержит некорректный токен. Выполните codex login.')
+    throw fatalError('Файл входа Codex содержит некорректный токен. Выполните codex login.')
   }
   const expiresAt = jwtExpiresAt(current)
   if (expiresAt !== undefined && expiresAt - Date.now() / 1000 < REFRESH_SKEW_SECONDS) {
@@ -231,29 +280,29 @@ async function readAuth(path) {
     info = await stat(target)
   } catch (error) {
     if (error && error.code === 'ENOENT') {
-      throw new Error('Вход Codex не найден. Выполните codex login и повторите.')
+      throw fatalError('Вход Codex не найден. Выполните codex login и повторите.')
     }
-    throw new Error('Не удалось прочитать вход Codex. Выполните codex login.')
+    throw fatalError('Не удалось прочитать вход Codex. Выполните codex login.')
   }
   if (!info.isFile()) {
-    throw new Error('Вход Codex не является обычным файлом. Выполните codex login.')
+    throw fatalError('Вход Codex не является обычным файлом. Выполните codex login.')
   }
   if (typeof process.getuid === 'function' && info.uid !== process.getuid()) {
-    throw new Error('Файл входа Codex принадлежит другому пользователю. Выполните codex login.')
+    throw fatalError('Файл входа Codex принадлежит другому пользователю. Выполните codex login.')
   }
   if ((info.mode & 0o077) !== 0) {
-    throw new Error(`Файл входа Codex доступен другим пользователям (${(info.mode & 0o777).toString(8)}). Выполните chmod 600 ${target}.`)
+    throw fatalError(`Файл входа Codex доступен другим пользователям (${(info.mode & 0o777).toString(8)}). Выполните chmod 600 ${target}.`)
   }
   let raw
   try {
     raw = await readFile(target, 'utf8')
   } catch {
-    throw new Error('Не удалось прочитать вход Codex. Выполните codex login.')
+    throw fatalError('Не удалось прочитать вход Codex. Выполните codex login.')
   }
   try {
     return JSON.parse(raw)
   } catch {
-    throw new Error('Файл входа Codex повреждён. Выполните codex login.')
+    throw fatalError('Файл входа Codex повреждён. Выполните codex login.')
   }
 }
 
@@ -289,9 +338,9 @@ async function refreshAccessToken(settings, signal) {
  * @returns {Promise<T>} the result.
  */
 function raceAbort(promise, signal) {
-  if (signal.aborted) return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Transcription cancelled.'))
+  if (signal.aborted) return Promise.reject(cancellationError(signal))
   return new Promise((resolve, reject) => {
-    const onAbort = () => reject(signal.reason instanceof Error ? signal.reason : new Error('Transcription cancelled.'))
+    const onAbort = () => reject(cancellationError(signal))
     signal.addEventListener('abort', onAbort, { once: true })
     promise.then(
       value => { signal.removeEventListener('abort', onAbort); resolve(value) },
@@ -309,7 +358,7 @@ async function performRefresh(settings) {
   const stored = auth?.tokens ?? {}
   const refreshToken = typeof stored.refresh_token === 'string' ? stored.refresh_token : ''
   if (refreshToken === '') {
-    throw new Error('Вход Codex просрочен. Выполните codex login и повторите.')
+    throw fatalError('Вход Codex просрочен. Выполните codex login и повторите.')
   }
   let response
   try {
@@ -324,22 +373,28 @@ async function performRefresh(settings) {
       signal: AbortSignal.timeout(30000),
     })
   } catch {
-    throw new Error('Нет соединения с OpenAI. Проверьте сеть и повторите.')
+    // Fatal, not transient: the request may have reached OpenAI and only the
+    // response been lost, in which case the single-use refresh token is already
+    // consumed. Replaying it could revoke the whole grant, so `codex login` is
+    // the only safe recovery.
+    throw fatalError('Нет соединения с OpenAI. Проверьте сеть, затем выполните codex login.')
   }
   if (!response.ok) {
     if (response.status === 400 || response.status === 401 || response.status === 403) {
-      throw new Error('Вход Codex истёк. Выполните codex login и повторите.')
+      throw fatalError('Вход Codex истёк. Выполните codex login и повторите.')
     }
-    throw new Error(`Обновление входа Codex не удалось (${response.status}). Повторите позже.`)
+    // A 5xx may have rotated the single-use refresh token before failing; replaying
+    // it could revoke the whole grant, so this stays fatal (and keeps the message).
+    throw fatalError(`Обновление входа Codex не удалось (${response.status}). Повторите позже.`)
   }
   let payload
   try {
     payload = await response.json()
   } catch {
-    throw new Error('Обновление входа Codex вернуло неожиданный ответ. Повторите позже.')
+    throw fatalError('Обновление входа Codex вернуло неожиданный ответ. Повторите позже.')
   }
   const access = typeof payload?.access_token === 'string' ? payload.access_token : ''
-  if (access === '') throw new Error('Обновление входа Codex не вернуло токен. Выполните codex login.')
+  if (access === '') throw fatalError('Обновление входа Codex не вернуло токен. Выполните codex login.')
   const nextRefresh = typeof payload?.refresh_token === 'string' && payload.refresh_token !== ''
     ? payload.refresh_token
     : refreshToken
@@ -349,7 +404,7 @@ async function performRefresh(settings) {
   } catch {
     // The rotation already happened; the file keeps the old pair, so say what is
     // actually wrong instead of surfacing EACCES from the write.
-    throw new Error('Не удалось сохранить обновлённый вход Codex. Проверьте права на ~/.codex/auth.json или выполните codex login.')
+    throw fatalError('Не удалось сохранить обновлённый вход Codex. Проверьте права на ~/.codex/auth.json или выполните codex login.')
   }
   if (persisted !== undefined && persisted.adopted === true) {
     // Another client rotated the grant first; its access token is the valid one.
@@ -434,23 +489,35 @@ async function mintClientSecret(settings, token, language, signal) {
     // elsewhere). Renew once, then retry — but a systematically rejected token must
     // not rotate the user's refresh token on every single dictation.
     if (Date.now() - lastRefreshAttemptAt < REFRESH_COOLDOWN_MS) {
-      throw new Error('OpenAI не принял вход Codex. Повторите через минуту или выполните codex login.')
+      throw fatalError('OpenAI не принял вход Codex. Повторите через минуту или выполните codex login.')
     }
     const renewed = await refreshAccessToken(settings, signal)
     response = await mintRequest(renewed, session, signal)
   }
   if (!response.ok) {
     if (response.status === 401 || response.status === 403) {
-      throw new Error('OpenAI не принял вход Codex. Выполните codex login.')
+      throw fatalError('OpenAI не принял вход Codex. Выполните codex login.')
     }
-    throw new Error(`OpenAI не открыл сессию (${response.status}). Повторите позже.`)
+    const message = response.status === 400
+      ? 'OpenAI не открыл сессию (400). Проверьте модель в настройках.'
+      : `OpenAI не открыл сессию (${response.status}). Повторите позже.`
+    // 429 and 5xx are transient; a 400 is a permanent request problem (model,
+    // fields) and retrying it would only repeat the same rejection.
+    if (response.status === 429 || response.status >= 500) throw retryableError(message)
+    throw fatalError(message)
   }
-  const payload = await response.json()
+  let payload
+  try {
+    payload = await response.json()
+  } catch {
+    // A malformed success body comes from the endpoint, not from the sign-in.
+    throw retryableError('OpenAI не выдал ключ сессии. Повторите попытку.')
+  }
   const secret = typeof payload?.value === 'string' && payload.value !== ''
     ? payload.value
     : payload?.client_secret?.value
   if (typeof secret !== 'string' || secret === '') {
-    throw new Error('OpenAI не выдал ключ сессии. Повторите попытку.')
+    throw retryableError('OpenAI не выдал ключ сессии. Повторите попытку.')
   }
   return secret
 }
@@ -464,9 +531,9 @@ async function mintRequest(token, session, signal) {
       signal: withTimeout(signal, 30000),
     })
   } catch (error) {
-    if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Transcription cancelled.')
+    if (signal.aborted) throw cancellationError(signal)
     // A transport failure otherwise surfaces as the runtime's English `TypeError`.
-    throw new Error('Нет соединения с OpenAI. Проверьте сеть и повторите.')
+    throw retryableError('Нет соединения с OpenAI. Проверьте сеть и повторите.')
   }
 }
 
@@ -523,6 +590,7 @@ function transcriptionSession(settings, language) {
 async function transcribeOverRealtime(settings, secret, pcm, options) {
   const { audioSeconds, language, signal } = options
   const stallMs = Math.max(20_000, settings.chunkSeconds * 2000)
+  const uploadStallMs = uploadStallTimeout(stallMs)
   const timeoutMs = Math.max(45_000, Math.round(audioSeconds * 1500) + 45_000, stallMs + 15_000)
   const collector = createCollector()
   const socket = new WebSocket(REALTIME_WS_URL, ['realtime', `openai-insecure-api-key.${secret}`])
@@ -545,7 +613,9 @@ async function transcribeOverRealtime(settings, secret, pcm, options) {
     collector.closeCode = event.code
   })
   socket.addEventListener('error', () => {
-    collector.error = collector.error ?? 'Нет соединения с OpenAI. Проверьте сеть.'
+    // A transport-level WebSocket failure is transient, unlike a permanent
+    // `invalid_request_error` arriving as a session message event.
+    collector.fail('Нет соединения с OpenAI. Проверьте сеть.', true)
   })
   try {
     await waitForOpen(socket, signal)
@@ -559,10 +629,24 @@ async function transcribeOverRealtime(settings, secret, pcm, options) {
       for (let offset = 0; offset < piece.length; offset += SUB_CHUNK_BYTES) {
         // Throttle on the socket's own queue instead of a fixed delay: a 10-minute
         // recording used to add ~3 s of self-inflicted sending time, and a slow link
-        // would still push the whole recording into the queue.
-        while (socket.bufferedAmount > MAX_BUFFERED_BYTES) {
+        // would still push the whole recording into the queue. A queue that never
+        // drains (half-open connection, no error/close event) must fail retryably
+        // instead of waiting forever, so a bounded stall without any drain progress
+        // is an error. A decrease in `bufferedAmount` resets the bound.
+        let buffered = socket.bufferedAmount
+        let lastBuffered = buffered
+        let lastDrainAt = Date.now()
+        while (buffered > MAX_BUFFERED_BYTES) {
           signal.throwIfAborted()
           if (collector.error !== null) break
+          buffered = socket.bufferedAmount
+          if (buffered < lastBuffered) {
+            lastBuffered = buffered
+            lastDrainAt = Date.now()
+          }
+          if (Date.now() - lastDrainAt >= uploadStallMs) {
+            throw retryableError('OpenAI не принял аудио вовремя: отправка не завершена. Повторите попытку.')
+          }
           await sleep(20)
         }
         socket.send(
@@ -580,14 +664,15 @@ async function transcribeOverRealtime(settings, secret, pcm, options) {
     // user must not receive the remaining words as if they were the whole message.
     if (collector.failed.size > 0) {
       const [itemId, reason] = collector.failed.entries().next().value
-      throw new Error(`OpenAI не расшифровал часть записи (${itemId}): ${reason}. Повторите попытку.`)
+      throw retryableError(`OpenAI не расшифровал часть записи (${itemId}): ${reason}. Повторите попытку.`)
     }
-    if (collector.error !== null) throw new Error(collector.error)
-    const text = collectorText(collector)
-    if (text === '' && collector.closed && collector.pending.length > 0) {
-      throw new Error(`Соединение с OpenAI закрылось (${collector.closeCode}). Повторите попытку.`)
-    }
-    return text
+    // A session error carries the server's own classification: server/rate-limit
+    // failures are retryable, request and unknown errors are fatal.
+    if (collector.error !== null) throw collectorError(collector)
+    // `awaitTranscripts` only returns once every sent commit is settled, so a
+    // socket that closed early has already failed the attempt; the text here is
+    // complete even when it is empty (a silent fragment).
+    return collectorText(collector)
   } finally {
     signal.removeEventListener('abort', abort)
     try {
@@ -667,22 +752,29 @@ function quietSplitPoint(pcm, from, to) {
 }
 
 /**
- * Wait until every commit has a result, the socket ends, or the deadline passes.
+ * Wait until every sent commit has a result, the socket ends, or the deadline passes.
+ *
+ * A close is a clean end only when all sent commits are settled. If the socket
+ * closes earlier, the items whose `committed` event was lost never entered the
+ * arrival list, so there is no way to tell which transcripts are missing: the
+ * only correct behaviour is a retryable failure, never the partial text.
  * @param {ReturnType<typeof createCollector>} collector - event accumulator.
  * @param {number} commits - commits sent.
  * @param {number} timeoutMs - overall deadline.
  * @param {AbortSignal} signal - caller cancellation.
+ * @param {number} stallMs - no-progress bound.
  */
 async function awaitTranscripts(collector, commits, timeoutMs, signal, stallMs) {
   const deadline = Date.now() + timeoutMs
   const stall = Math.max(20_000, Number.isFinite(stallMs) ? stallMs : 0)
+  const incomplete = () => collector.pending.length > 0 || collector.settled < commits
   let lastProgress = ''
   let lastProgressAt = Date.now()
   while (Date.now() < deadline) {
     signal.throwIfAborted()
-    if (collector.error !== null) throw new Error(collector.error)
-    if (collector.pending.length === 0 && collector.settled >= commits) return
-    if (collector.closed) return
+    if (collector.error !== null) throw collectorError(collector)
+    if (!incomplete()) return
+    if (collector.closed) throw incompleteCloseError(collector)
     const progress = `${collector.order.length}:${collector.settled}`
     if (progress !== lastProgress) {
       lastProgress = progress
@@ -690,20 +782,67 @@ async function awaitTranscripts(collector, commits, timeoutMs, signal, stallMs) 
     } else if (Date.now() - lastProgressAt > stall) {
       // Returning here would report a truncated dictation as success; a dictation
       // tool that silently loses words is worse than one that reports an error.
-      throw new Error('OpenAI не ответил вовремя: расшифровка не завершена. Повторите попытку.')
+      throw retryableError('OpenAI не ответил вовремя: расшифровка не завершена. Повторите попытку.')
     }
     await sleep(50)
   }
-  if (collector.pending.length > 0) {
-    throw new Error('OpenAI не ответил вовремя: расшифровка не завершена. Повторите попытку.')
+  if (incomplete()) {
+    if (collector.closed) throw incompleteCloseError(collector)
+    throw retryableError('OpenAI не ответил вовремя: расшифровка не завершена. Повторите попытку.')
   }
+}
+
+/**
+ * The failure for a socket that closed before every sent commit settled.
+ * @param {ReturnType<typeof createCollector>} collector - event accumulator.
+ * @returns {Error} retryable incomplete-close error.
+ */
+function incompleteCloseError(collector) {
+  return retryableError(`Соединение с OpenAI закрылось (${collector.closeCode}): расшифровка не завершена. Повторите попытку.`)
+}
+
+/**
+ * Build the error a session `error` event represents, preserving the server's own
+ * classification instead of retrying permanent request errors.
+ * @param {ReturnType<typeof createCollector>} collector - event accumulator.
+ * @returns {Error} retryable or fatal error carrying the collected message.
+ */
+function collectorError(collector) {
+  return collector.errorRetryable === true ? retryableError(collector.error) : fatalError(collector.error)
+}
+
+/**
+ * Whether a Realtime `error` event is worth another fresh session. Server and
+ * rate-limit failures are transient; `invalid_request_error` (a wrong model or
+ * field) and unknown types are permanent, matching the retry policy's
+ * conservative default for unrecognized failures.
+ * @param {unknown} detail - the event's `error` object.
+ * @returns {boolean} true when retrying may succeed.
+ */
+function isTransientSessionError(detail) {
+  const type = typeof detail?.type === 'string' ? detail.type : ''
+  const code = typeof detail?.code === 'string' ? detail.code : ''
+  if (type === 'server_error') return true
+  return type === 'rate_limit_error' || type === 'rate_limit_exceeded'
+    || code === 'rate_limit_error' || code === 'rate_limit_exceeded'
+}
+
+/**
+ * The no-drain bound for an upload backpressure wait, read at call time so tests
+ * can shrink it.
+ * @param {number} fallbackMs - the attempt's stall bound.
+ * @returns {number} milliseconds without drain progress before the wait fails.
+ */
+function uploadStallTimeout(fallbackMs) {
+  const value = uploadStallHook.milliseconds
+  return Number.isFinite(value) && value > 0 ? value : fallbackMs
 }
 
 function waitForOpen(socket, signal) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       cleanup()
-      reject(new Error('OpenAI не ответил за 20 секунд. Повторите попытку.'))
+      reject(retryableError('OpenAI не ответил за 20 секунд. Повторите попытку.'))
     }, 20000)
     const cleanup = () => {
       clearTimeout(timer)
@@ -718,15 +857,15 @@ function waitForOpen(socket, signal) {
     }
     const onError = () => {
       cleanup()
-      reject(new Error('Нет соединения с OpenAI. Проверьте сеть.'))
+      reject(retryableError('Нет соединения с OpenAI. Проверьте сеть.'))
     }
     const onClose = (event) => {
       cleanup()
-      reject(new Error(`OpenAI закрыл соединение (${event.code}). Повторите попытку.`))
+      reject(retryableError(`OpenAI закрыл соединение (${event.code}). Повторите попытку.`))
     }
     const onAbort = () => {
       cleanup()
-      reject(signal.reason instanceof Error ? signal.reason : new Error('Transcription cancelled.'))
+      reject(cancellationError(signal))
     }
     socket.addEventListener('open', onOpen, { once: true })
     socket.addEventListener('error', onError, { once: true })
@@ -765,6 +904,8 @@ function createCollector() {
     /** @type {Map<string, string>} */ failed: new Map(),
     /** @type {string[]} */ unmatched: [],
     /** @type {string | null} */ error: null,
+    /** Whether the first session-level `error` is transient; false is the safe default. */
+    errorRetryable: false,
     closed: false,
     closeCode: 0,
     /** Add an item id to the arrival list and the previous_item_id chain. */
@@ -777,6 +918,17 @@ function createCollector() {
       if (!this.previousOf.has(itemId)) {
         this.previousOf.set(itemId, typeof previousId === 'string' && previousId !== '' ? previousId : null)
       }
+    },
+    /**
+     * Record the first session-level error together with its retry classification,
+     * so a permanent request error is not replayed on a fresh session.
+     * @param {string} message - cleaned message, already prefixed with `OpenAI:`.
+     * @param {boolean} retryable - whether another session may succeed.
+     */
+    fail(message, retryable) {
+      if (this.error !== null) return
+      this.error = message
+      this.errorRetryable = retryable === true
     },
     handle(event) {
       const type = typeof event?.type === 'string' ? event.type : ''
@@ -807,7 +959,7 @@ function createCollector() {
           this.failed.set(itemId, message)
           this.remember(itemId, undefined)
         } else {
-          this.error = this.error ?? `OpenAI: ${message}`
+          this.fail(`OpenAI: ${message}`, true)
         }
         return
       }
@@ -815,7 +967,7 @@ function createCollector() {
         const detail = event.error
         const raw = typeof detail?.message === 'string' ? detail.message : 'неизвестная ошибка'
         const message = raw.replace(/\s+/g, ' ').trim().slice(0, 120)
-        this.error = this.error ?? `OpenAI: ${message}`
+        this.fail(`OpenAI: ${message}`, isTransientSessionError(detail))
       }
     },
     /**
@@ -865,11 +1017,11 @@ function collectorText(collector) {
  */
 function parseWav(bytes) {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength < 44) {
-    throw new Error('Запись слишком короткая.')
+    throw fatalError('Запись слишком короткая.')
   }
   const ascii = (offset, length) => String.fromCharCode(...bytes.subarray(offset, offset + length))
   if (ascii(0, 4) !== 'RIFF' || ascii(8, 4) !== 'WAVE') {
-    throw new Error('Формат записи не поддерживается.')
+    throw fatalError('Формат записи не поддерживается.')
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   let offset = 12
@@ -894,10 +1046,10 @@ function parseWav(bytes) {
     }
     offset = body + size + (size % 2)
   }
-  if (format === null || data === null) throw new Error('Запись не читается.')
-  if (format.bits !== 16) throw new Error('Формат записи не поддерживается.')
+  if (format === null || data === null) throw fatalError('Запись не читается.')
+  if (format.bits !== 16) throw fatalError('Формат записи не поддерживается.')
   if (format.channels < 1 || format.sampleRate < 8000) {
-    throw new Error('Формат записи не поддерживается.')
+    throw fatalError('Формат записи не поддерживается.')
   }
   const frames = Math.floor(data.byteLength / (2 * format.channels))
   return { ...format, data, frames }
@@ -978,8 +1130,116 @@ function sleep(milliseconds) {
 }
 
 /**
+ * Build an error that the retry loop may repeat: an OpenAI-side failure that is
+ * expected to be transient, such as a dropped socket or a 429.
+ * @param {string} message - short Russian sentence shown in the Voice Input toolbar.
+ * @returns {Error} error tagged `retryable: true`.
+ */
+function retryableError(message) {
+  const error = new Error(message)
+  error.retryable = true
+  return error
+}
+
+/**
+ * Build an error that retrying cannot fix: a credential, input, or protocol
+ * problem. The loop rethrows it on the first attempt.
+ * @param {string} message - short Russian sentence shown in the Voice Input toolbar.
+ * @returns {Error} error tagged `retryable: false`.
+ */
+function fatalError(message) {
+  const error = new Error(message)
+  error.retryable = false
+  return error
+}
+
+/**
+ * The error a cancelled attempt throws. The caller's own reason wins, so the
+ * existing cancellation message is preserved; it is never marked retryable.
+ * @param {AbortSignal} signal - caller cancellation.
+ * @returns {Error} cancellation error.
+ */
+function cancellationError(signal) {
+  const error = signal?.reason instanceof Error ? signal.reason : new Error('Transcription cancelled.')
+  try {
+    error.retryable = false
+  } catch {
+    // A frozen caller-provided reason still carries its own identity; the retry
+    // loop detects cancellation through the signal.
+  }
+  return error
+}
+
+/**
+ * @param {unknown} error - error thrown by one attempt.
+ * @returns {boolean} true only when the error was explicitly marked transient.
+ */
+function isRetryable(error) {
+  return Boolean(error) && error.retryable === true
+}
+
+/**
+ * A cancelled attempt must never be retried, even if some error along the way
+ * carries a stale tag.
+ * @param {unknown} error - error thrown by one attempt.
+ * @param {AbortSignal} signal - caller cancellation.
+ * @returns {boolean} true when the caller cancelled the attempt.
+ */
+function isCancellation(error, signal) {
+  if (signal?.aborted === true) return true
+  if (signal !== undefined && signal.reason !== undefined && error === signal.reason) return true
+  return Boolean(error) && error.name === 'AbortError'
+}
+
+/** Attempt count for one transcription, read from the test-overridable policy. */
+function retryAttempts() {
+  const value = retryPolicy.attempts
+  return Number.isInteger(value) && value > 0 ? value : RETRY_ATTEMPTS
+}
+
+/**
+ * Delay before retry number `attempt` (1-based). The last configured delay is
+ * reused if an override lists fewer delays than attempts.
+ * @param {number} attempt - the attempt that just failed.
+ * @returns {number} delay in milliseconds.
+ */
+function retryDelay(attempt) {
+  const delays = Array.isArray(retryPolicy.backoffMs) ? retryPolicy.backoffMs : RETRY_BACKOFF_MS
+  const value = delays[Math.min(Math.max(0, attempt - 1), delays.length - 1)]
+  return Number.isFinite(value) && value >= 0 ? value : 0
+}
+
+/**
+ * Sleep between attempts, but stop at once when the caller cancels.
+ * @param {number} attempt - the attempt that just failed.
+ * @param {AbortSignal} signal - caller cancellation.
+ */
+async function waitBeforeRetry(attempt, signal) {
+  if (signal.aborted) throw cancellationError(signal)
+  const delay = retryDelay(attempt)
+  if (delay <= 0) return
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup()
+      resolve()
+    }, delay)
+    const onAbort = () => {
+      cleanup()
+      reject(cancellationError(signal))
+    }
+    const cleanup = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/**
  * Pure helpers exported for the unit tests: they are the parts of the plugin that
- * can be checked without a Host, a microphone, or OpenAI.
+ * can be checked without a Host, a microphone, or OpenAI. `retryPolicy` is a
+ * mutable test hook: the retry loop reads it at call time, and tests shrink the
+ * delays and attempt count temporarily.
  */
 export const internals = {
   DEFAULT_MODEL,
@@ -988,6 +1248,8 @@ export const internals = {
   REALTIME_RATE,
   MIN_COMMIT_BYTES,
   LANGUAGES,
+  retryPolicy,
+  uploadStallMs: uploadStallHook,
   resolveSettings,
   transcriptionSession,
   parseWav,

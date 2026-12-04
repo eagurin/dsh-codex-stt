@@ -3,8 +3,21 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, chmodSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply } from '../index.js'
+import { apply, internals } from '../index.js'
 import { wav } from './helpers.mjs'
+
+/** The plugin's test hook: shorten the retry delays so a transport test does not sleep 4 s. */
+function overrideRetryPolicy(t, { attempts, backoffMs }) {
+  const policy = internals.retryPolicy
+  const originalAttempts = policy.attempts
+  const originalBackoff = Array.isArray(policy.backoffMs) ? [...policy.backoffMs] : policy.backoffMs
+  policy.attempts = attempts
+  policy.backoffMs = [...backoffMs]
+  t.after(() => {
+    policy.attempts = originalAttempts
+    policy.backoffMs = originalBackoff
+  })
+}
 
 /** Register the recognizer the way the Host does and return it. */
 function recognizer(settings) {
@@ -34,6 +47,7 @@ test('a transport failure during session minting is a Russian sentence, not "fet
   const dir = mkdtempSync(join(tmpdir(), 'stt-err-'))
   const original = globalThis.fetch
   try {
+    overrideRetryPolicy(t, { attempts: 3, backoffMs: [5, 10] })
     globalThis.fetch = async () => { throw new TypeError('fetch failed') }
     const provider = recognizer({ authFile: signIn(dir) })
     await assert.rejects(
@@ -46,10 +60,11 @@ test('a transport failure during session minting is a Russian sentence, not "fet
   }
 })
 
-test('cancellation is reported as cancellation, not as a network failure', async () => {
+test('cancellation is reported as cancellation, not as a network failure', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'stt-err-'))
   const original = globalThis.fetch
   try {
+    overrideRetryPolicy(t, { attempts: 3, backoffMs: [5, 10] })
     globalThis.fetch = async () => { throw new TypeError('fetch failed') }
     const provider = recognizer({ authFile: signIn(dir) })
     const controller = new AbortController()
