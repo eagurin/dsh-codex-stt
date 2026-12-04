@@ -59,6 +59,32 @@ test('the first error is kept and trimmed', () => {
   assert.equal(collector.error, 'OpenAI: line one line two')
 })
 
+test('a session error keeps the server classification', () => {
+  const server = createCollector()
+  server.handle({ type: 'error', error: { type: 'server_error', message: 'boom' } })
+  assert.equal(server.errorRetryable, true)
+
+  const limited = createCollector()
+  limited.handle({ type: 'error', error: { type: 'rate_limit_error', code: 'rate_limit_exceeded', message: 'slow down' } })
+  assert.equal(limited.errorRetryable, true)
+
+  const permanent = createCollector()
+  permanent.handle({ type: 'error', error: { type: 'invalid_request_error', message: 'bad model' } })
+  assert.equal(permanent.error, 'OpenAI: bad model')
+  assert.equal(permanent.errorRetryable, false)
+
+  const unknown = createCollector()
+  unknown.handle({ type: 'error', error: { message: 'no type' } })
+  assert.equal(unknown.errorRetryable, false)
+
+  // The first error decides both the message and the classification.
+  const mixed = createCollector()
+  mixed.handle({ type: 'error', error: { type: 'invalid_request_error', message: 'first' } })
+  mixed.handle({ type: 'error', error: { type: 'server_error', message: 'second' } })
+  assert.equal(mixed.error, 'OpenAI: first')
+  assert.equal(mixed.errorRetryable, false)
+})
+
 test('unknown and malformed events are ignored', () => {
   const collector = createCollector()
   for (const event of [null, {}, { type: 'something.else' }, { type: 'error' }, { type: 'error', error: {} }]) {

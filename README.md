@@ -110,12 +110,15 @@ chunks, commits it in fragments cut near pauses, and joins the fragment transcri
 The access token is exchanged for a short-lived Realtime client secret; the refresh token stays in
 `~/.codex/auth.json`. See [docs/architecture.md](docs/architecture.md) for the details.
 
-Recognition retries itself when the failure is transient: a dropped WebSocket, a stalled session, a
-failed fragment, a handshake or progress timeout, or a `429`/`5xx` from the client-secret endpoint.
-One dictation gets up to **3 attempts**, 1 s and then 3 s apart, and every attempt opens a fresh
-session with a freshly minted client secret. Auth, input, and cancellation errors are not retried,
-and a failed dictation never returns a partial transcript — the last short Russian error is shown
-unchanged.
+Recognition retries itself when the failure is transient: a dropped WebSocket (or one that closes
+before every fragment is transcribed), a stalled session, a queue that never drains, a failed
+fragment, a handshake or progress timeout, a `429`/`5xx` from the client-secret endpoint, or a
+session `error` event classified `server_error` or rate-limited. One dictation gets up to **3
+attempts**, 1 s and then 3 s apart, and every attempt opens a fresh session with a freshly minted
+client secret. Auth, input, cancellation, and permanent request errors (`invalid_request_error`, for
+example a wrong `model`) are not retried, and a failed dictation never returns a partial transcript —
+the last short Russian error is shown unchanged. A transport failure while refreshing the sign-in is
+also not retried: the single-use refresh token may already be consumed, so run `codex login`.
 
 ## Quality
 
@@ -161,9 +164,9 @@ clear error instead of silently degrading. There is no API-key mode today.
 | «Вход Codex не выполнен…» | The file exists but has no access token (often an API-key sign-in) | `codex login` with a ChatGPT sign-in |
 | «Вход Codex просрочен…» | The stored grant expired | `codex login` |
 | «Обновление входа Codex не вернуло токен…» | The refresh response was malformed | `codex login` |
-| «Нет соединения с OpenAI…» | Network or proxy blocks `api.openai.com`/`auth.openai.com` | Check access; the plugin already retries this transient failure automatically |
+| «Нет соединения с OpenAI…» | Network or proxy blocks `api.openai.com`/`auth.openai.com` | Check access; a session or mint failure is retried automatically, but a failure while refreshing the sign-in is not (the single-use token may be consumed), so run `codex login` |
 | «Файл входа Codex доступен другим пользователям…» | `auth.json` is group/world-readable | `chmod 600 ~/.codex/auth.json` |
-| `Speech recognition failed: fetch failed` | A transport failure before the plugin could map it | Check the network; the plugin already retried the transient path |
+| `Speech recognition failed: fetch failed` | A transport failure the plugin could not attribute to a known endpoint | Check the network; if it happens while the Codex sign-in is being refreshed, run `codex login` |
 
 More: [docs/troubleshooting.md](docs/troubleshooting.md).
 
@@ -214,10 +217,13 @@ ChatGPT/Codex, без ключа Platform API и без скачивания м�
 распознать**. Текст вставляется в черновик, его можно править; отправляете сами. Распознаватель и
 язык — в **Плагины → Голосовой ввод**; по умолчанию русский. Одна запись — до 10 минут.
 
-**Повторы.** При временном сбое OpenAI (обрыв соединения, зависшая сессия, сбой фрагмента,
-тайм-аут, `429`/`5xx` при выдаче ключа сессии) распознавание повторяется автоматически: до трёх
-попыток с паузами 1 с и 3 с, каждая — в новой сессии. Ошибки входа, формата записи и отмена не
-повторяются; частичный текст никогда не выдаётся за успех.
+**Повторы.** При временном сбое OpenAI (обрыв соединения или закрытие до расшифровки всех
+фрагментов, зависшая сессия, затор отправки, сбой фрагмента, тайм-аут, серверная ошибка сессии,
+`429`/`5xx` при выдаче ключа сессии) распознавание повторяется автоматически: до трёх попыток с
+паузами 1 с и 3 с, каждая — в новой сессии. Ошибки входа, формата записи, отмена и постоянные ошибки
+запроса (`invalid_request_error`, например неверная модель) не повторяются; частичный текст никогда
+не выдаётся за успех. Сетевой сбой при обновлении входа тоже не повторяется: refresh-токен
+одноразовый, поэтому после него нужен `codex login`.
 
 **Приватность.** Аудио уходит только в OpenAI и нигде не сохраняется. Единственная локальная
 запись — обновлённая пара токенов обратно в `~/.codex/auth.json`, и только если там всё ещё лежит

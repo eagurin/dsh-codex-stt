@@ -23,9 +23,9 @@ function recognizer(settings) {
   return provider
 }
 
-/** A sign-in file the plugin accepts, with a token that never expires. */
-function signIn(dir) {
-  const payload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url')
+/** A sign-in file the plugin accepts; a negative `expiresIn` makes it already expired. */
+function signIn(dir, { expiresIn = 3600 } = {}) {
+  const payload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + expiresIn })).toString('base64url')
   const token = `header.${payload}.signature`
   const file = join(dir, 'auth.json')
   writeFileSync(file, JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: token, refresh_token: 'refresh-token' } }))
@@ -43,6 +43,14 @@ function recording() {
   return new Uint8Array(wav({ frames: 16000, sample: () => 2000 }))
 }
 
+/**
+ * Nine seconds at 24 kHz with `chunkSeconds: 5`: long enough for two commits, so a
+ * lost second transcript is observable.
+ */
+function twoFragmentRecording() {
+  return new Uint8Array(wav({ frames: 96000, sample: () => 2000 }))
+}
+
 /** The plugin's test hook: shorten the delays and keep the attempt count explicit. */
 function overrideRetryPolicy(t, { attempts, backoffMs }) {
   const policy = internals.retryPolicy
@@ -54,6 +62,17 @@ function overrideRetryPolicy(t, { attempts, backoffMs }) {
   t.after(() => {
     policy.attempts = originalAttempts
     policy.backoffMs = originalBackoff
+  })
+}
+
+/** The plugin's send-side test hook: shorten the no-drain bound for a fake socket. */
+function overrideUploadStall(t, milliseconds) {
+  const hook = internals.uploadStallMs
+  assert.ok(hook && typeof hook === 'object', 'internals.uploadStallMs must be exported for tests')
+  const original = hook.milliseconds
+  hook.milliseconds = milliseconds
+  t.after(() => {
+    hook.milliseconds = original
   })
 }
 
@@ -192,6 +211,14 @@ async function waitForCommit(socket) {
   )
 }
 
+/** Wait until the provider has sent `count` commits on this socket. */
+async function waitForCommits(socket, count) {
+  return await waitFor(
+    () => (socket.sent.filter((message) => message.type === 'input_audio_buffer.commit').length >= count ? true : undefined),
+    `${count} input_audio_buffer.commit`,
+  )
+}
+
 /** Answer one commit with a committed item and its transcript. */
 async function completeTurn(socket, text, itemId = 'item-1') {
   socket.emitOpen()
@@ -204,6 +231,24 @@ async function completeTurn(socket, text, itemId = 'item-1') {
   })
 }
 
+/** Complete both commits of a two-fragment session, chaining their item ids. */
+async function completeTwoTurns(socket, firstText, secondText) {
+  socket.emitOpen()
+  await waitForCommits(socket, 2)
+  socket.emitMessage({ type: 'input_audio_buffer.committed', item_id: 'item-1', previous_item_id: null })
+  socket.emitMessage({
+    type: 'conversation.item.input_audio_transcription.completed',
+    item_id: 'item-1',
+    transcript: firstText,
+  })
+  socket.emitMessage({ type: 'input_audio_buffer.committed', item_id: 'item-2', previous_item_id: 'item-1' })
+  socket.emitMessage({
+    type: 'conversation.item.input_audio_transcription.completed',
+    item_id: 'item-2',
+    transcript: secondText,
+  })
+}
+
 test('a fatal mint rejection is not retried', async (t) => {
   const dir = scratch(t)
   const calls = installFetch(t, {
@@ -212,19 +257,14 @@ test('a fatal mint rejection is not retried', async (t) => {
   })
   overrideRetryPolicy(t, { attempts: 3, backoffMs: [5, 10] })
   const provider = recognizer({ authFile: signIn(dir) })
-  let attempts = 0
   await assert.rejects(
-    async () => {
-      attempts += 1
-      await provider.transcribe({ audio: recording(), language: 'ru' }, new AbortController().signal)
-    },
+    () => provider.transcribe({ audio: recording(), language: 'ru' }, new AbortController().signal),
     (error) => {
       assert.match(error.message, /OpenAI не принял вход Codex/)
       assert.equal(error.retryable, false)
       return true
     },
   )
-  assert.equal(attempts, 1)
   // One 401, the forced refresh, and the mint retry after it. A second
   // transcription attempt would issue a third mint request.
   assert.equal(calls.mint, 2, 'the fatal error was retried')
@@ -340,4 +380,298 @@ test('a clean first attempt makes exactly one attempt and never sleeps', async (
   assert.equal(WebSocket.instances.length, 1)
   assert.equal(calls.mint, 1)
   assert.ok(Date.now() - startedAt < 1000, 'a successful first attempt must not sleep')
+})
+
+test('a close after some commits is a retryable incomplete error, never a partial success', async (t) => {
+  const dir = scratch(t)
+  installFetch(t, { mint: async () => mintResponse(), refresh: async () => refreshedTokenResponse() })
+  const WebSocket = installWebSocket(t)
+  overrideRetryPolicy(t, { attempts: 1, backoffMs: [5, 10] })
+  const provider = recognizer({ authFile: signIn(dir), chunkSeconds: 5 })
+
+  const pending = provider.transcribe({ audio: twoFragmentRecording(), language: 'ru' }, new AbortController().signal)
+  const socket = await waitFor(() => WebSocket.instances[0], 'the WebSocket')
+  await socketReady(socket)
+  socket.emitOpen()
+  await waitForCommits(socket, 2)
+  // Only the first of two committed fragments is transcribed before the socket ends.
+  socket.emitMessage({ type: 'input_audio_buffer.committed', item_id: 'item-1', previous_item_id: null })
+  socket.emitMessage({
+    type: 'conversation.item.input_audio_transcription.completed',
+    item_id: 'item-1',
+    transcript: 'первый',
+  })
+  socket.emitClose(1006)
+
+  await assert.rejects(pending, (error) => {
+    assert.equal(
+      error.message,
+      'Соединение с OpenAI закрылось (1006): расшифровка не завершена. Повторите попытку.',
+    )
+    assert.equal(error.retryable, true)
+    return true
+  })
+  assert.equal(WebSocket.instances.length, 1)
+})
+
+test('an incomplete close reopens a fresh session and completes the whole transcript', async (t) => {
+  const dir = scratch(t)
+  const calls = installFetch(t, { mint: async () => mintResponse(), refresh: async () => refreshedTokenResponse() })
+  const WebSocket = installWebSocket(t)
+  overrideRetryPolicy(t, { attempts: 3, backoffMs: [5, 10] })
+  const provider = recognizer({ authFile: signIn(dir), chunkSeconds: 5 })
+
+  const pending = provider.transcribe({ audio: twoFragmentRecording(), language: 'ru' }, new AbortController().signal)
+  const first = await waitFor(() => WebSocket.instances[0], 'the first WebSocket')
+  await socketReady(first)
+  first.emitOpen()
+  await waitForCommits(first, 2)
+  first.emitMessage({ type: 'input_audio_buffer.committed', item_id: 'item-1', previous_item_id: null })
+  first.emitMessage({
+    type: 'conversation.item.input_audio_transcription.completed',
+    item_id: 'item-1',
+    transcript: 'первый',
+  })
+  first.emitClose(1006)
+
+  const second = await waitFor(() => WebSocket.instances[1], 'the retry WebSocket')
+  await socketReady(second)
+  await completeTwoTurns(second, 'первый', 'второй')
+
+  const result = await pending
+  assert.equal(result.text, 'первый второй')
+  assert.equal(WebSocket.instances.length, 2, 'the incomplete close did not open a fresh session')
+  assert.equal(calls.mint, 2, 'every attempt must mint a fresh client secret')
+})
+
+test('a close before the first committed event is a retryable error, not an empty success', async (t) => {
+  const dir = scratch(t)
+  installFetch(t, { mint: async () => mintResponse(), refresh: async () => refreshedTokenResponse() })
+  const WebSocket = installWebSocket(t)
+  overrideRetryPolicy(t, { attempts: 1, backoffMs: [5, 10] })
+  const provider = recognizer({ authFile: signIn(dir) })
+
+  const pending = provider.transcribe({ audio: recording(), language: 'ru' }, new AbortController().signal)
+  const socket = await waitFor(() => WebSocket.instances[0], 'the WebSocket')
+  await socketReady(socket)
+  socket.emitOpen()
+  await waitForCommit(socket)
+  // The `committed` event never arrives, so the item is not even in arrival order.
+  socket.emitClose(1006)
+
+  await assert.rejects(pending, (error) => {
+    assert.equal(
+      error.message,
+      'Соединение с OpenAI закрылось (1006): расшифровка не завершена. Повторите попытку.',
+    )
+    assert.equal(error.retryable, true)
+    return true
+  })
+})
+
+test('a refresh transport failure is fatal and the single-use token is not replayed', async (t) => {
+  const dir = scratch(t)
+  const calls = installFetch(t, {
+    mint: async () => mintResponse(),
+    refresh: async () => { throw new TypeError('fetch failed') },
+  })
+  overrideRetryPolicy(t, { attempts: 3, backoffMs: [5, 10] })
+  const provider = recognizer({ authFile: signIn(dir, { expiresIn: -3600 }) })
+
+  await assert.rejects(
+    () => provider.transcribe({ audio: recording(), language: 'ru' }, new AbortController().signal),
+    (error) => {
+      assert.equal(error.message, 'Нет соединения с OpenAI. Проверьте сеть и повторите.')
+      assert.equal(error.retryable, false)
+      return true
+    },
+  )
+  assert.equal(calls.refresh, 1, 'the single-use refresh token must never be replayed')
+  assert.equal(calls.mint, 0)
+})
+
+test('a never-draining upload queue fails retryably within the bound', { timeout: 5000 }, async (t) => {
+  const dir = scratch(t)
+  installFetch(t, { mint: async () => mintResponse(), refresh: async () => refreshedTokenResponse() })
+  const WebSocket = installWebSocket(t)
+  overrideRetryPolicy(t, { attempts: 1, backoffMs: [5, 10] })
+  overrideUploadStall(t, 20)
+  const provider = recognizer({ authFile: signIn(dir) })
+
+  const startedAt = Date.now()
+  const pending = provider.transcribe({ audio: recording(), language: 'ru' }, new AbortController().signal)
+  const socket = await waitFor(() => WebSocket.instances[0], 'the WebSocket')
+  await socketReady(socket)
+  socket.emitOpen()
+  // Half-open link: the queue is over the cap and nothing ever drains.
+  socket.bufferedAmount = 300_000
+
+  await assert.rejects(pending, (error) => {
+    assert.equal(error.message, 'OpenAI не принял аудио вовремя: отправка не завершена. Повторите попытку.')
+    assert.equal(error.retryable, true)
+    return true
+  })
+  assert.ok(Date.now() - startedAt < 2000, 'the upload stall did not respect the bound')
+})
+
+test('an upload stall is retried on a fresh session', { timeout: 5000 }, async (t) => {
+  const dir = scratch(t)
+  const calls = installFetch(t, { mint: async () => mintResponse(), refresh: async () => refreshedTokenResponse() })
+  const WebSocket = installWebSocket(t)
+  overrideRetryPolicy(t, { attempts: 3, backoffMs: [5, 10] })
+  overrideUploadStall(t, 20)
+  const provider = recognizer({ authFile: signIn(dir) })
+
+  const pending = provider.transcribe({ audio: recording(), language: 'ru' }, new AbortController().signal)
+  const first = await waitFor(() => WebSocket.instances[0], 'the first WebSocket')
+  await socketReady(first)
+  first.emitOpen()
+  first.bufferedAmount = 300_000
+
+  const second = await waitFor(() => WebSocket.instances[1], 'the retry WebSocket')
+  await socketReady(second)
+  await completeTurn(second, 'после затора')
+
+  const result = await pending
+  assert.equal(result.text, 'после затора')
+  assert.equal(WebSocket.instances.length, 2)
+  assert.equal(calls.mint, 2)
+})
+
+test('a WebSocket error after the handshake is still retryable', async (t) => {
+  const dir = scratch(t)
+  const calls = installFetch(t, { mint: async () => mintResponse(), refresh: async () => refreshedTokenResponse() })
+  const WebSocket = installWebSocket(t)
+  overrideRetryPolicy(t, { attempts: 3, backoffMs: [5, 10] })
+  const provider = recognizer({ authFile: signIn(dir) })
+
+  const pending = provider.transcribe({ audio: recording(), language: 'ru' }, new AbortController().signal)
+  const first = await waitFor(() => WebSocket.instances[0], 'the first WebSocket')
+  await socketReady(first)
+  first.emitOpen()
+  await waitForCommit(first)
+  first.emitError()
+
+  const second = await waitFor(() => WebSocket.instances[1], 'the retry WebSocket')
+  await socketReady(second)
+  await completeTurn(second, 'после сбоя')
+
+  const result = await pending
+  assert.equal(result.text, 'после сбоя')
+  assert.equal(WebSocket.instances.length, 2)
+  assert.equal(calls.mint, 2)
+})
+
+test('an invalid_request_error event is fatal and is not retried on a fresh session', async (t) => {
+  const dir = scratch(t)
+  const calls = installFetch(t, { mint: async () => mintResponse(), refresh: async () => refreshedTokenResponse() })
+  const WebSocket = installWebSocket(t)
+  overrideRetryPolicy(t, { attempts: 3, backoffMs: [5, 10] })
+  const provider = recognizer({ authFile: signIn(dir) })
+
+  const pending = provider.transcribe({ audio: recording(), language: 'ru' }, new AbortController().signal)
+  const socket = await waitFor(() => WebSocket.instances[0], 'the WebSocket')
+  await socketReady(socket)
+  socket.emitOpen()
+  await waitForCommit(socket)
+  socket.emitMessage({ type: 'input_audio_buffer.committed', item_id: 'item-1', previous_item_id: null })
+  socket.emitMessage({
+    type: 'error',
+    error: { type: 'invalid_request_error', message: 'Invalid model: nope' },
+  })
+
+  await assert.rejects(pending, (error) => {
+    assert.equal(error.message, 'OpenAI: Invalid model: nope')
+    assert.equal(error.retryable, false)
+    return true
+  })
+  assert.equal(WebSocket.instances.length, 1, 'a permanent request error must not reopen the session')
+  assert.equal(calls.mint, 1)
+})
+
+test('a 429 while minting is retried until a session opens', async (t) => {
+  const dir = scratch(t)
+  const calls = installFetch(t, {
+    mint: async (call) => call === 1
+      ? { ok: false, status: 429, json: async () => ({}) }
+      : mintResponse(),
+    refresh: async () => refreshedTokenResponse(),
+  })
+  const WebSocket = installWebSocket(t)
+  overrideRetryPolicy(t, { attempts: 3, backoffMs: [5, 10] })
+  const provider = recognizer({ authFile: signIn(dir) })
+
+  const pending = provider.transcribe({ audio: recording(), language: 'ru' }, new AbortController().signal)
+  const socket = await waitFor(() => WebSocket.instances[0], 'the WebSocket')
+  await socketReady(socket)
+  await completeTurn(socket, 'после 429')
+
+  const result = await pending
+  assert.equal(result.text, 'после 429')
+  assert.equal(calls.mint, 2)
+  assert.equal(WebSocket.instances.length, 1)
+})
+
+test('a successful token refresh is not repeated on the next attempt', async (t) => {
+  const dir = scratch(t)
+  const calls = installFetch(t, { mint: async () => mintResponse(), refresh: async () => refreshedTokenResponse() })
+  const WebSocket = installWebSocket(t)
+  overrideRetryPolicy(t, { attempts: 3, backoffMs: [5, 10] })
+  const provider = recognizer({ authFile: signIn(dir, { expiresIn: -3600 }) })
+
+  const pending = provider.transcribe({ audio: recording(), language: 'ru' }, new AbortController().signal)
+  const first = await waitFor(() => WebSocket.instances[0], 'the first WebSocket')
+  await socketReady(first)
+  first.emitError()
+
+  const second = await waitFor(() => WebSocket.instances[1], 'the retry WebSocket')
+  await socketReady(second)
+  await completeTurn(second, 'обновлено')
+
+  const result = await pending
+  assert.equal(result.text, 'обновлено')
+  assert.equal(calls.refresh, 1, 'the renewed access token must not rotate the grant twice')
+  assert.equal(calls.mint, 2)
+})
+
+test('aborting during an open session cancels without another attempt', async (t) => {
+  const dir = scratch(t)
+  const calls = installFetch(t, { mint: async () => mintResponse(), refresh: async () => refreshedTokenResponse() })
+  const WebSocket = installWebSocket(t)
+  overrideRetryPolicy(t, { attempts: 3, backoffMs: [5, 10] })
+  const provider = recognizer({ authFile: signIn(dir) })
+  const controller = new AbortController()
+
+  const pending = provider.transcribe({ audio: recording(), language: 'ru' }, controller.signal)
+  const socket = await waitFor(() => WebSocket.instances[0], 'the WebSocket')
+  await socketReady(socket)
+  socket.emitOpen()
+  // Keep the provider in the send loop, after the handshake, so the abort lands mid-send.
+  socket.bufferedAmount = 300_000
+  await tick(30)
+  controller.abort(new Error('Transcription cancelled.'))
+
+  await assert.rejects(pending, /Transcription cancelled/)
+  assert.equal(WebSocket.instances.length, 1, 'cancellation must not open another session')
+  assert.equal(calls.mint, 1)
+})
+
+test('a 400 while minting points at the model and is not retried', async (t) => {
+  const dir = scratch(t)
+  const calls = installFetch(t, {
+    mint: async () => ({ ok: false, status: 400, json: async () => ({}) }),
+    refresh: async () => refreshedTokenResponse(),
+  })
+  overrideRetryPolicy(t, { attempts: 3, backoffMs: [5, 10] })
+  const provider = recognizer({ authFile: signIn(dir) })
+
+  await assert.rejects(
+    () => provider.transcribe({ audio: recording(), language: 'ru' }, new AbortController().signal),
+    (error) => {
+      assert.equal(error.message, 'OpenAI не открыл сессию (400). Проверьте модель в настройках.')
+      assert.equal(error.retryable, false)
+      return true
+    },
+  )
+  assert.equal(calls.mint, 1)
 })

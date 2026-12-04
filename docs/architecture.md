@@ -78,7 +78,9 @@ sign other Codex clients out. The plugin therefore:
   preserved, and removes the temp file when the rename fails.
 
 A failed refresh surfaces as «Вход Codex истёк. Выполните codex login и повторите.» and the user signs
-in again.
+in again. A transport failure while refreshing is fatal and is never replayed: the request may have
+reached OpenAI and the single-use refresh token may already be consumed, so a retry could revoke the
+whole grant. `codex login` is the fix.
 
 ## Audio path
 
@@ -107,18 +109,21 @@ and then 3000 ms between attempts:
 3. open the WebSocket, send the audio, and wait for every committed fragment.
 
 Every attempt re-reads the sign-in file and mints a new client secret; a failed session is never
-reused. `REFRESH_COOLDOWN_MS` still limits token rotation, so a systematically rejected sign-in
-cannot rotate the grant on every attempt.
+reused. `REFRESH_COOLDOWN_MS` limits rotation driven by a systematically rejected access token (the
+mint-`401` path), so it cannot rotate the grant on every attempt; it does not gate a proactive
+refresh before an expiring token.
 
 | Class | Examples | Behaviour |
 |---|---|---|
-| Retryable | Socket error or close, handshake timeout, stall / no-progress timeout, failed fragment, `error` event from the session, `429`/`5xx` or a missing secret while minting, transport failure while refreshing the token | Retried while attempts remain; when they run out, the last error is rethrown unchanged |
-| Fatal | Missing, corrupt, or expired sign-in; a rejected access token; an unusable input WAV | Rethrown immediately on the first attempt |
+| Retryable | Socket error or a close before every sent commit settled, handshake timeout, stall / no-progress timeout, upload backpressure with no drain progress, failed fragment, a session `error` event classified `server_error` or rate-limited, `429`/`5xx` or a missing secret while minting | Retried while attempts remain; when they run out, the last error is rethrown unchanged |
+| Fatal | Missing, corrupt, or expired sign-in; a rejected access token; a transport failure while refreshing the token (a lost response may mean the single-use token was already consumed); a session `error` event classified `invalid_request_error` or with an unknown type; a `400` while minting; an unusable input WAV | Rethrown immediately on the first attempt |
 | Cancellation | `signal` aborted before or during an attempt, including during a backoff wait | Rethrown immediately; never retried |
 
 Unknown errors are fatal (the conservative default). The final error is the last attempt's error
 object, so the toolbar keeps the short Russian sentence verbatim. A failed attempt never returns a
-partial transcript: success requires every committed fragment to have its transcript.
+partial transcript: success requires every committed fragment to have its transcript. The worst case
+is bounded: a retried long recording can take a few times the single-attempt budget before the error
+appears; the Host's abort always wins.
 
 The delays and attempt count are module constants (`RETRY_ATTEMPTS`, `RETRY_BACKOFF_MS`), not user
 configuration; tests override them through `internals.retryPolicy`.
