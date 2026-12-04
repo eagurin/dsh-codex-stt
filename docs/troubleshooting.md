@@ -45,7 +45,9 @@ request errors are never retried.
 | «OpenAI не открыл сессию (N). Повторите позже.» | The client-secret endpoint refused the session (`N` = HTTP status) | The plugin retries `429`/`5xx` automatically; a `400` has its own message above |
 | «OpenAI не выдал ключ сессии. Повторите попытку.» | Unexpected response shape | The plugin retries this automatically; update the bundle if it repeats after three attempts |
 | «Нет соединения с OpenAI. Проверьте сеть.» | DNS, proxy, or firewall blocked the WebSocket | The plugin retries this automatically; check network and proxy settings if all attempts fail |
-| «Нет соединения с OpenAI. Проверьте сеть и повторите.» | The network failed while minting a session or refreshing the token | A mint failure is retried automatically. A refresh failure is not: its response may be lost after the single-use refresh token was consumed, so replaying it could revoke the grant — check the network, then run `codex login` |
+| «Нет соединения с OpenAI. Проверьте сеть и повторите.» | The network failed while minting a session | The plugin retries this automatically; check network and proxy settings if all attempts fail |
+| «Нет соединения с OpenAI. Проверьте сеть, затем выполните codex login.» | The network failed while refreshing the token: the response may be lost after the single-use refresh token was consumed, so it is never replayed | Check the network, then run `codex login` |
+| «OpenAI не принял аудио вовремя: отправка не завершена. Повторите попытку.» | The session's send queue stopped draining (often a half-open connection) | The plugin retries this automatically; check network and proxy stability if all attempts fail |
 | «OpenAI не ответил за 20 секунд. Повторите попытку.» | The connection handshake stalled | The plugin retries this automatically; check proxy latency if all attempts fail |
 | «OpenAI не ответил вовремя: расшифровка не завершена. Повторите попытку.» | The session stopped making progress | The plugin retries this automatically; retry a shorter recording if all attempts fail |
 | «OpenAI закрыл соединение (N). Повторите попытку.» / «Соединение с OpenAI закрылось (N)…» | The server ended the session mid-transcription | The plugin retries this automatically; on `4001`/`4003` verify the sign-in |
@@ -84,7 +86,8 @@ the DSH log if the page showed a crash. Never include tokens or `auth.json` cont
 
 | «Вход Codex не выполнен. Выполните codex login и повторите.» | Файл входа есть, но в нём нет access token (часто это вход по API-ключу) | `codex login` с входом ChatGPT |
 | «Обновление входа Codex не вернуло токен. Выполните codex login.» | Ответ на обновление токена пришёл без токена | `codex login` |
-| «Нет соединения с OpenAI. Проверьте сеть и повторите.» | Сеть или прокси не пускают `api.openai.com` / `auth.openai.com`; при обновлении входа ответ мог потеряться после того, как одноразовый refresh-токен уже израсходован | Сбой выдачи ключа сессии повторяется автоматически; сбой обновления входа — нет, выполните `codex login` |
+| «Нет соединения с OpenAI. Проверьте сеть и повторите.» | Сеть или прокси не пускают `api.openai.com` при выдаче ключа сессии | Плагин повторяет такой сбой автоматически; проверить доступ, если не помогло |
+| «Нет соединения с OpenAI. Проверьте сеть, затем выполните codex login.» | Сеть потерялась при обновлении входа: одноразовый refresh-токен мог уже быть израсходован, поэтому он не повторяется | Проверить доступ, затем выполнить `codex login` |
 
 > Плагин читает и **перезаписывает** файл `authFile` при обновлении входа. Указывайте там только
 > Codex `auth.json`.

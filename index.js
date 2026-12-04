@@ -377,7 +377,7 @@ async function performRefresh(settings) {
     // response been lost, in which case the single-use refresh token is already
     // consumed. Replaying it could revoke the whole grant, so `codex login` is
     // the only safe recovery.
-    throw fatalError('Нет соединения с OpenAI. Проверьте сеть и повторите.')
+    throw fatalError('Нет соединения с OpenAI. Проверьте сеть, затем выполните codex login.')
   }
   if (!response.ok) {
     if (response.status === 400 || response.status === 401 || response.status === 403) {

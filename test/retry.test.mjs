@@ -481,7 +481,7 @@ test('a refresh transport failure is fatal and the single-use token is not repla
   await assert.rejects(
     () => provider.transcribe({ audio: recording(), language: 'ru' }, new AbortController().signal),
     (error) => {
-      assert.equal(error.message, 'Нет соединения с OpenAI. Проверьте сеть и повторите.')
+      assert.equal(error.message, 'Нет соединения с OpenAI. Проверьте сеть, затем выполните codex login.')
       assert.equal(error.retryable, false)
       return true
     },
